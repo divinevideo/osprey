@@ -201,3 +201,33 @@ def test_pending_outputs_prevent_final_offset_commit() -> None:
         assert consumer.commits == 0
     finally:
         waiting.kill()
+
+
+def test_active_checkpoint_waits_for_handler_and_output_receipts() -> None:
+    handoff = OutputHandoff(enabled=True)
+    consumer = Consumer(record())
+    partition = TopicPartition('actions', 0)
+    consumer._subscription.all_consumed_offsets = lambda: {partition: OffsetAndMetadata(43, '')}
+    requests = []
+    consumer.commit_async = lambda **request: requests.append(request)
+    stream = KafkaInputStream(consumer)
+    stream.configure_handoff(handoff)
+    context = next(stream)
+    stream._checkpoint_completed_outputs()
+    assert requests == []
+    handoff.set_pending_output(bytes_pending=1, batches_pending=1)
+    with context:
+        context.set_disposition('completed')
+    stream._checkpoint_completed_outputs()
+    assert requests == []
+    assert consumer._coordinator.config['enable_auto_commit'] is False
+
+    handoff.set_pending_output(bytes_pending=0, batches_pending=0)
+    stream._checkpoint_completed_outputs()
+    stream._checkpoint_completed_outputs()
+    assert len(requests) == 1
+    assert requests[0]['offsets'][partition].offset == 43
+    requests[0]['callback'](requests[0]['offsets'], RuntimeError('commit failed'))
+    stream._checkpoint_completed_outputs()
+    assert len(requests) == 1
+    assert 'offset_commit_failed' in handoff.snapshot()['blocked_reasons']

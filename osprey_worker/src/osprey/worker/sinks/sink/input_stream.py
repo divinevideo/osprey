@@ -446,7 +446,8 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         self._commit_state = 'unrequested'
         self._committed_offsets: dict[Any, Any] = {}
         self._activation_epoch: int | None = None
-        self._startup_auto_commit: bool | None = None
+        self._checkpoint_pending = False
+        self._checkpointed_offsets: dict[Any, Any] = {}
         self._startup_positions: dict[Any, Any] = {}
         self._startup_position_epoch = -1
 
@@ -463,12 +464,11 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         ):
             raise ValueError('maintenance requires automatic offset reset to be disabled (none)')
         self._handoff = handoff
+        # Kafka's periodic and rebalance commits use the consumed cursor, not
+        # the output receipts. Only explicit checkpoints may advance it.
+        self._consumer._coordinator.config['enable_auto_commit'] = False
         if start_paused:
             handoff.pause_before_intake()
-            # Both periodic commits and rejoin preparation read this pinned
-            # coordinator setting. Startup membership must not write offsets.
-            self._startup_auto_commit = self._consumer._coordinator.config['enable_auto_commit']
-            self._consumer._coordinator.config['enable_auto_commit'] = False
         stream = self
 
         class Listener(ConsumerRebalanceListener):  # type: ignore[misc]  # Pinned kafka-python has no type metadata.
@@ -547,10 +547,52 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         if not assignment or set(offsets) != assignment or self._commit_state != 'unrequested':
             return
         if handoff.activate_before_intake():
-            if self._startup_auto_commit is not None:
-                self._consumer._coordinator.config['enable_auto_commit'] = self._startup_auto_commit
-                self._startup_auto_commit = None
             self._activation_epoch = None
+
+    def _checkpoint_completed_outputs(self) -> None:
+        """Commit a settled cursor before the next intake poll."""
+        handoff = self._handoff
+        assert handoff is not None
+        if self._checkpoint_pending or not self._accepted_next_offsets:
+            return
+        snapshot = handoff.snapshot()
+        if snapshot['state'] != 'running' or any(
+            snapshot[key] for key in ('active', 'poll_active', 'pending_bytes', 'pending_batches', 'pending_deliveries')
+        ):
+            return
+        assignment = set(self._consumer.assignment())
+        epoch = self._membership_epoch
+        consumed = self._consumer._subscription.all_consumed_offsets()
+        offsets = {
+            partition: value
+            for partition, value in consumed.items()
+            if (partition.topic, partition.partition) in self._accepted_next_offsets
+        }
+        if len(offsets) != len(self._accepted_next_offsets) or any(
+            partition not in assignment
+            or value.offset != self._accepted_next_offsets[(partition.topic, partition.partition)]
+            for partition, value in offsets.items()
+        ):
+            handoff.block('invalid_source_record')
+            return
+        if offsets == self._checkpointed_offsets:
+            return
+        self._checkpoint_pending = True
+
+        def committed(actual_offsets, response) -> None:
+            self._checkpoint_pending = False
+            if epoch != self._membership_epoch or assignment != set(self._consumer.assignment()):
+                handoff.membership_changed()
+            elif response is not None or actual_offsets != offsets:
+                handoff.block('offset_commit_failed')
+            else:
+                self._checkpointed_offsets = offsets
+
+        try:
+            self._consumer.commit_async(offsets=offsets, callback=committed)
+        except Exception:
+            self._checkpoint_pending = False
+            handoff.block('offset_commit_failed')
 
     def request_handoff_commit(self) -> bool:
         handoff = self._handoff
@@ -561,7 +603,7 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         try:
             if self._commit_state in {'pending', 'confirmed'}:
                 return True
-            if self._commit_state == 'failed':
+            if self._commit_state == 'failed' or self._checkpoint_pending:
                 return False
             snapshot = handoff.snapshot()
             if (
@@ -626,6 +668,7 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         assert handoff is not None
         while True:
             with self._consumer_lock:
+                self._checkpoint_completed_outputs()
                 held = not handoff.admission_open
                 self._held = held
                 assignment = self._consumer.assignment()

@@ -74,9 +74,13 @@ replacement sequence after verifying the barrier.
 Startup pause is a separate `paused` state. It accepts no records, performs no
 final output shutdown or offset commit, and has no drain deadline. Ordinary
 group assignments may change while these untouched replacement workers join.
-The pinned coordinator's automatic commits are disabled throughout startup
-pause, including rebalance-time commits. The original commit policy is restored
-only after explicit activation. Missing broker offsets must remain missing;
+The pinned coordinator's automatic commits stay disabled in maintenance mode,
+including after activation and during rebalances. While running, the poll owner
+checkpoints accepted offsets only at a boundary with no active handlers or
+pending required output. A reported commit failure blocks intake. An outstanding
+commit prevents another checkpoint or final drain commit. This does
+not make output and Kafka commits atomic: a crash after persistence but before
+the broker commit can replay output. Missing broker offsets must remain missing;
 startup must not manufacture a recovery boundary from a reset position.
 The `startup` receipt reports readiness, a local membership epoch, and consumer
 positions. These positions are not acknowledged commit receipts. Independently

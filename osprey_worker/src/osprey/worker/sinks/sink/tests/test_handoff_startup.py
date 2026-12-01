@@ -183,7 +183,7 @@ def test_pristine_pause_disables_automatic_commits_until_explicit_activation():
         context = waiting.get(timeout=1)
         with context:
             context.set_disposition('completed')
-        assert consumer._coordinator.config['enable_auto_commit'] is True
+        assert consumer._coordinator.config['enable_auto_commit'] is False
     finally:
         waiting.kill()
 
