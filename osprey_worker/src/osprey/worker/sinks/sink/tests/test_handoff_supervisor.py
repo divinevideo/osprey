@@ -127,3 +127,33 @@ def test_maintenance_supervisor_never_exits_a_blocked_worker() -> None:
     )
     supervisor.tick()
     assert handoff.snapshot()['state'] == 'blocked'
+
+
+def test_multi_output_tolerates_side_effect_failures_but_blocks_on_clickhouse() -> None:
+    from osprey.worker.sinks.sink.output_sink import MultiOutputSink
+
+    class Failing:
+        timeout = 1
+        max_retries = 0
+        manages_insert_transport = False
+
+        def will_do_work(self, result: object) -> bool:
+            return True
+
+        def push(self, result: object) -> None:
+            raise RuntimeError('relay-manager 500')
+
+    tolerant = OutputHandoff(enabled=True, tolerate_record_failures=True)
+    sink = MultiOutputSink([Failing()])
+    sink._handoff = tolerant
+    sink.push(SimpleNamespace())
+    assert tolerant.snapshot()['state'] == 'running'
+    assert tolerant.snapshot()['tolerated'] == {'required_output_failed': 1}
+
+    clickhouse = Failing()
+    clickhouse.manages_insert_transport = True
+    blocking = OutputHandoff(enabled=True, tolerate_record_failures=True)
+    sink = MultiOutputSink([clickhouse])
+    sink._handoff = blocking
+    sink.push(SimpleNamespace())
+    assert blocking.snapshot()['state'] == 'blocked'

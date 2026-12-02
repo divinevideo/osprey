@@ -106,6 +106,14 @@ class MultiOutputSink(BaseOutputSink):
 
         return push_with_retry
 
+    def _record_failure(self, sink: BaseOutputSink) -> None:
+        assert self._handoff is not None
+        if getattr(sink, 'manages_insert_transport', False):
+            # The ClickHouse row may be lost: never checkpoint past it.
+            self._handoff.block('required_output_failed')
+        else:
+            self._handoff.record_failure('required_output_failed')
+
     def push(self, result: ExecutionResult) -> None:
         errors: Dict[BaseOutputSink, BaseException] = {}
 
@@ -119,13 +127,13 @@ class MultiOutputSink(BaseOutputSink):
                     logger.exception(f'Timeout exception raised when pushing event to sink: {sink_name}')
                     errors[sink] = timeout_exc
                     if self._handoff:
-                        self._handoff.block('required_output_failed')
+                        self._record_failure(sink)
                     metrics.increment('output_sink.timeout', tags=[f'sink:{sink_name}'])
                     sentry_sdk.capture_exception()
                 except Exception as exc:
                     errors[sink] = exc
                     if self._handoff:
-                        self._handoff.block('required_output_failed')
+                        self._record_failure(sink)
                     metrics.increment(
                         'output_sink.error', tags=[f'sink:{sink_name}', f'error:{exc.__class__.__name__}']
                     )

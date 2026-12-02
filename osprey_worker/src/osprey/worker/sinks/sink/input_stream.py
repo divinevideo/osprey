@@ -41,6 +41,9 @@ from typing_extensions import Protocol
 
 logger = get_logger()
 
+# Bounded by the group's rebalance timeout (max_poll_interval_ms, 300 s by default).
+REVOKE_SETTLE_SECONDS = 20.0
+
 _T = TypeVar('_T', covariant=True)
 _PydanticModelT = TypeVar('_PydanticModelT', bound=BaseModel, covariant=True)
 
@@ -450,6 +453,7 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         self._checkpointed_offsets: dict[Any, Any] = {}
         self._steady_state = False
         self._checkpoint_started: float | None = None
+        self._checkpoint_generation = 0
         self._startup_positions: dict[Any, Any] = {}
         self._startup_position_epoch = -1
 
@@ -462,7 +466,7 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
             raise ValueError('maintenance must be configured before Kafka intake')
         if not self._consumer.config.get('group_id'):
             raise ValueError('maintenance requires a named Kafka group')
-        if (
+        if not steady_state and (
             self._consumer.config.get('auto_offset_reset') != 'none'
             or self._consumer._subscription.has_default_offset_reset_policy()
         ):
@@ -479,7 +483,7 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         class Listener(ConsumerRebalanceListener):  # type: ignore[misc]  # Pinned kafka-python has no type metadata.
             def on_partitions_revoked(self, partitions):
                 if stream._assignment_seen and partitions:
-                    stream._on_handoff_membership_change(handoff)
+                    stream._on_handoff_membership_change(handoff, revoked=True)
                 stream._membership_epoch += 1
 
             def on_partitions_assigned(self, partitions):
@@ -487,22 +491,67 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
                     stream._on_handoff_membership_change(handoff)
                 stream._assignment_seen = True
                 stream._membership_epoch += 1
-                if not handoff.admission_open and partitions:
+                if (not handoff.admission_open or stream._held) and partitions:
                     stream._consumer.pause(*partitions)
 
         self._consumer.subscribe(topics=sorted(self._consumer.subscription()), listener=Listener())
 
-    def _on_handoff_membership_change(self, handoff: OutputHandoff) -> None:
-        if (
-            self._steady_state
-            and handoff.snapshot()['state'] == 'running'
-            and self._checkpoint_started is None
-            and not self._checkpoint_pending
-        ):
-            self._accepted_next_offsets.clear()
-            self._checkpointed_offsets.clear()
-            return
+    def _on_handoff_membership_change(self, handoff: OutputHandoff, *, revoked: bool = False) -> None:
+        if self._steady_state and handoff.snapshot()['state'] == 'running':
+            if self._checkpoint_started is None and not self._checkpoint_pending:
+                self._reset_steady_checkpoint()
+                return
+            if revoked and self._settle_and_commit_before_revoke(handoff):
+                self._reset_steady_checkpoint()
+                return
         handoff.membership_changed()
+
+    def _reset_steady_checkpoint(self) -> None:
+        self._accepted_next_offsets.clear()
+        self._checkpointed_offsets.clear()
+        self._checkpoint_started = None
+        self._checkpoint_pending = False
+        # An async commit still in flight now belongs to an older assignment.
+        self._checkpoint_generation += 1
+
+    def _settle_and_commit_before_revoke(self, handoff: OutputHandoff) -> bool:
+        """Kafka's revoke callback: finish accepted work, then commit it, before the group moves on.
+
+        Runs inside poll(); other greenlets keep handling and flushing meanwhile.
+        """
+        deadline = time.monotonic() + REVOKE_SETTLE_SECONDS
+        while True:
+            snapshot = handoff.snapshot()
+            if snapshot['state'] != 'running':
+                return False
+            if not any(snapshot[key] for key in ('active', 'pending_bytes', 'pending_batches', 'pending_deliveries')):
+                break
+            if time.monotonic() >= deadline:
+                return False
+            if not snapshot['active'] and snapshot['pending_batches']:
+                handoff.request_flush()
+            gevent.sleep(0.05)
+        if not self._accepted_next_offsets:
+            return True
+        assignment = set(self._consumer.assignment())
+        consumed = self._consumer._subscription.all_consumed_offsets()
+        offsets = {
+            partition: value
+            for partition, value in consumed.items()
+            if (partition.topic, partition.partition) in self._accepted_next_offsets
+        }
+        if len(offsets) != len(self._accepted_next_offsets) or any(
+            partition not in assignment
+            or value.offset != self._accepted_next_offsets[(partition.topic, partition.partition)]
+            for partition, value in offsets.items()
+        ):
+            return False
+        try:
+            self._consumer.commit(offsets=offsets)
+        except Exception:
+            logger.exception('Kafka commit before partition revocation failed')
+            return False
+        return True
 
     @property
     def holding(self) -> bool:
@@ -595,8 +644,11 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         if offsets == self._checkpointed_offsets:
             return
         self._checkpoint_pending = True
+        generation = self._checkpoint_generation
 
         def committed(actual_offsets, response) -> None:
+            if generation != self._checkpoint_generation:
+                return  # Superseded by a synchronous commit at revocation.
             self._checkpoint_pending = False
             if epoch != self._membership_epoch or assignment != set(self._consumer.assignment()):
                 handoff.membership_changed()
@@ -699,6 +751,11 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
                     or (self._checkpoint_started is not None and time.monotonic() - self._checkpoint_started >= 1)
                 )
                 held = not handoff.admission_open or checkpoint_barrier
+                if checkpoint_barrier and not self._checkpoint_pending:
+                    snapshot = handoff.snapshot()
+                    if not snapshot['active'] and snapshot['pending_batches']:
+                        # Settle the window now instead of waiting for the timer.
+                        handoff.request_flush()
                 self._held = held
                 assignment = self._consumer.assignment()
                 if held:
@@ -748,7 +805,8 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
                     )
                     handoff.bind_action(action, position)
                 except Exception:
-                    handoff.block('invalid_source_record')
+                    logger.exception('Error while decoding a Kafka record')
+                    handoff.record_failure('invalid_source_record')
                     handoff.finish(position, 'failed')
                     continue
                 yield HandoffActionContext(action, handoff, position)

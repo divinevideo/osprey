@@ -45,7 +45,7 @@ def test_disabled_maintenance_keeps_existing_reset_policy() -> None:
 
 
 @pytest.mark.parametrize(
-    'maintenance,clickhouse,expected', [(False, False, 'latest'), (True, False, 'none'), (False, True, 'none')]
+    'maintenance,clickhouse,expected', [(False, False, 'latest'), (True, False, 'none'), (False, True, 'latest')]
 )
 def test_command_input_constructor_uses_reviewed_reset_policy(
     maintenance: bool, clickhouse: bool, expected: str

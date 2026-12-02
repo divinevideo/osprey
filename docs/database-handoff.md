@@ -5,20 +5,27 @@ finishes accepted classifications and required output, and remains alive while
 reporting local accounting. This does not change rules, make remote effects
 transactional, or authorize a database switch.
 
-For Kafka input with ClickHouse output, steady-state execution also requires
-explicit output checkpoints and disables automatic offset reset. It accepts work
-immediately, without a maintenance flag or activation signal. After at most a
-one-second admission window (plus any poll already in flight), it pauses intake
-to let handlers and output settle while continuing broker membership polls.
-It requires a positive ClickHouse flush interval. A membership change with
-uncheckpointed work blocks the worker rather than checkpointing a stale
-assignment; an idle rebalance can continue. In steady state a blocked worker
-exits nonzero without flushing, so Kubernetes restarts it from the last settled
-checkpoint and the unsettled records are processed again. SIGTERM drains:
-admission closes, accepted work and the ClickHouse buffer flush, the offsets are
-committed, and the process exits zero once the broker confirms the commit. Never
-reset offsets to clear a crash loop. This remains at-least-once delivery across
-Kafka and ClickHouse, not a transaction.
+For Kafka input with ClickHouse output and a named consumer group, steady-state
+execution also uses explicit output checkpoints instead of Kafka's automatic
+commits. It accepts work immediately, without a maintenance flag or activation
+signal, and keeps the existing `latest` reset policy. After at most a one-second
+admission window (plus any poll already in flight), it pauses intake, flushes
+the ClickHouse buffer, and commits once handlers and output have settled, while
+continuing broker membership polls.
+
+Per-record failures keep the existing policy: a record whose rules, decoding or
+side-effect sinks fail is logged and settled, never replayed forever. A lost or
+unconfirmed ClickHouse insert blocks the worker instead. On a partition
+revocation the worker first lets accepted work settle and commits it, then
+releases the partitions; if that cannot finish within 20 seconds it blocks.
+In steady state a blocked worker exits nonzero without flushing, so Kubernetes
+restarts it from the last settled checkpoint and the unsettled records are
+processed again. SIGTERM drains: admission closes, accepted work and the
+ClickHouse buffer flush, the offsets are committed, and the process exits zero
+once the broker confirms the commit. Never reset offsets to clear a crash loop.
+This remains at-least-once delivery across Kafka and ClickHouse, not a
+transaction. Without a consumer group the worker keeps Kafka's automatic
+commits and logs a warning.
 
 The default is off. Set `OSPREY_MIGRATION_HANDOFF=true` only in a reviewed,
 measured maintenance configuration using Kafka input. The implementation requires
