@@ -44,13 +44,20 @@ def test_disabled_maintenance_keeps_existing_reset_policy() -> None:
     assert consumer.listener is None
 
 
-@pytest.mark.parametrize('maintenance,expected', [(False, 'latest'), (True, 'none')])
-def test_command_input_constructor_uses_reviewed_reset_policy(maintenance: bool, expected: str) -> None:
+@pytest.mark.parametrize(
+    'maintenance,clickhouse,expected', [(False, False, 'latest'), (True, False, 'none'), (False, True, 'latest')]
+)
+def test_command_input_constructor_uses_reviewed_reset_policy(
+    maintenance: bool, clickhouse: bool, expected: str
+) -> None:
     config = SimpleNamespace(
         get_str=lambda key, default: {'OSPREY_KAFKA_INPUT_STREAM_TOPIC': 'synthetic-actions'}.get(key, default),
         get_optional_str=lambda key: {'OSPREY_KAFKA_GROUP_ID': 'synthetic-group'}.get(key),
         get_str_list=lambda key, default: ['127.0.0.1:19092'],
-        get_bool=lambda key, default: maintenance if key == 'OSPREY_MIGRATION_HANDOFF' else default,
+        get_bool=lambda key, default: {
+            'OSPREY_MIGRATION_HANDOFF': maintenance,
+            'OSPREY_CLICKHOUSE_OUTPUT_SINK': clickhouse,
+        }.get(key, default),
     )
     captured: dict[str, Any] = {}
 

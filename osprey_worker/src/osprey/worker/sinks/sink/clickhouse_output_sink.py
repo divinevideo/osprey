@@ -120,6 +120,7 @@ class ClickHouseOutputSink(BaseOutputSink):
             self._handoff = handoff
             self.max_retries = 0
             self.manages_insert_transport = True
+            handoff.register_flusher(self.request_flush)
 
     def will_do_work(self, result: ExecutionResult) -> bool:
         return True
@@ -232,6 +233,14 @@ class ClickHouseOutputSink(BaseOutputSink):
         self._flush_timer = None
         if timer is not None and timer is not gevent.getcurrent():
             timer.kill(block=False)
+
+    def request_flush(self) -> None:
+        """Flush buffered rows now, without waiting for the timer or batch size."""
+        with self._state_lock:
+            if self._stopped or not self._buffer or self._flush_in_progress or self._owned_batch is not None:
+                return
+            self._cancel_flush_timer_locked()
+            self._flush_timer = gevent.spawn(self._flush_from_timer)
 
     def _flush_from_timer(self) -> None:
         try:

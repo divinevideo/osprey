@@ -18,6 +18,7 @@ gevent_config.track_greenlet_tree = False
 
 import multiprocessing
 import os
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from typing import Optional, Set, TextIO, cast
 
@@ -58,6 +59,13 @@ from osprey.worker.sinks.utils.kafka import PatchedKafkaConsumer
 LOGGER = get_logger()
 
 CONFIG_SENTRY_OTHER_SINKS_DSN = 'SENTRY_OTHER_SINKS_DSN'
+
+
+def _exit_after_checkpoint(code: int) -> None:
+    # Skip interpreter teardown: atexit and sink stop() hooks could flush rows
+    # whose Kafka records were never checkpointed, or block the exit.
+    sys.stdout.flush()
+    os._exit(code)
 
 
 def init_config() -> Config:
@@ -148,21 +156,31 @@ def run_rules_sink(
         raise NotImplementedError(f'{input_stream_source_string} is not a valid input stream source.')
 
     input_stream = get_rules_sink_input_stream(input_stream_source)
+    persistent_checkpoints = (
+        isinstance(input_stream, KafkaInputStream)
+        and config.get_bool('OSPREY_CLICKHOUSE_OUTPUT_SINK', False)
+        and bool(config.get_optional_str('OSPREY_KAFKA_GROUP_ID'))
+    )
+    if isinstance(input_stream, KafkaInputStream) and not persistent_checkpoints and not handoff_enabled:
+        LOGGER.warning('Kafka offsets are committed automatically: rows still buffered for ClickHouse can be lost')
     output_sink = bootstrap_output_sinks(config=config)
     handoff = None
-    if handoff_enabled:
+    if handoff_enabled or persistent_checkpoints:
         if not isinstance(input_stream, KafkaInputStream) or kafka.__version__ != '1.4.7':
             raise RuntimeError('maintenance requires the reviewed Kafka input implementation')
         handoff = OutputHandoff(
-            enabled=True, max_pending_bytes=config.get_int('OSPREY_MIGRATION_MAX_PENDING_BYTES', 16 * 1024 * 1024)
+            enabled=True,
+            max_pending_bytes=config.get_int('OSPREY_MIGRATION_MAX_PENDING_BYTES', 16 * 1024 * 1024),
+            tolerate_record_failures=not handoff_enabled,
         )
         output_sink.configure_handoff(handoff)
-        input_stream.configure_handoff(handoff, start_paused=start_paused)
+        input_stream.configure_handoff(handoff, start_paused=start_paused, steady_state=not handoff_enabled)
         supervisor = HandoffSupervisor(
             handoff,
             input_stream,
             output_sink,
             deadline_seconds=config.get_int('OSPREY_MIGRATION_DRAIN_DEADLINE_SECONDS', 120),
+            exit_process=None if handoff_enabled else _exit_after_checkpoint,
         )
         # Signal callbacks only close admission. Accepted work is joined and
         # flushed by the held supervisor, never from a signal callback.

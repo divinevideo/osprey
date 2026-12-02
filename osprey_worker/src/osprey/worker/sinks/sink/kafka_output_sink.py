@@ -59,9 +59,14 @@ class KafkaOutputSink(BaseOutputSink):
     def _failed(self, token: int, error: Any) -> None:
         with self._lock:
             if token in self._deliveries:
-                self._deliveries[token].failed = True
                 assert self._handoff is not None
-                self._handoff.block('kafka_delivery_failed')
+                if self._handoff.tolerate_record_failures:
+                    # Before checkpoints these sends were fire-and-forget.
+                    del self._deliveries[token]
+                    self._handoff.record_failure('kafka_delivery_failed')
+                else:
+                    self._deliveries[token].failed = True
+                    self._handoff.block('kafka_delivery_failed')
                 self._update_pending()
 
     def maintenance_status(self) -> dict[str, int]:

@@ -3,7 +3,30 @@
 `run-rules-sink` has an opt-in maintenance mode. It closes Kafka admission,
 finishes accepted classifications and required output, and remains alive while
 reporting local accounting. This does not change rules, make remote effects
-transactional, change steady-state Kafka commits, or authorize a database switch.
+transactional, or authorize a database switch.
+
+For Kafka input with ClickHouse output and a named consumer group, steady-state
+execution also uses explicit output checkpoints instead of Kafka's automatic
+commits. It accepts work immediately, without a maintenance flag or activation
+signal, and keeps the existing `latest` reset policy. After at most a one-second
+admission window (plus any poll already in flight), it pauses intake, flushes
+the ClickHouse buffer, and commits once handlers and output have settled, while
+continuing broker membership polls.
+
+Per-record failures keep the existing policy: a record whose rules, decoding or
+side-effect sinks fail is logged and settled, never replayed forever. A lost or
+unconfirmed ClickHouse insert blocks the worker instead. On a partition
+revocation the worker first lets accepted work settle and commits it, then
+releases the partitions; if that cannot finish within 6 seconds (inside the
+default 10 second group session timeout) it blocks.
+In steady state a blocked worker exits nonzero without flushing, so Kubernetes
+restarts it from the last settled checkpoint and the unsettled records are
+processed again. SIGTERM drains: admission closes, accepted work and the
+ClickHouse buffer flush, the offsets are committed, and the process exits zero
+once the broker confirms the commit. Never reset offsets to clear a crash loop.
+This remains at-least-once delivery across Kafka and ClickHouse, not a
+transaction. Without a consumer group the worker keeps Kafka's automatic
+commits and logs a warning.
 
 The default is off. Set `OSPREY_MIGRATION_HANDOFF=true` only in a reviewed,
 measured maintenance configuration using Kafka input. The implementation requires
@@ -74,9 +97,13 @@ replacement sequence after verifying the barrier.
 Startup pause is a separate `paused` state. It accepts no records, performs no
 final output shutdown or offset commit, and has no drain deadline. Ordinary
 group assignments may change while these untouched replacement workers join.
-The pinned coordinator's automatic commits are disabled throughout startup
-pause, including rebalance-time commits. The original commit policy is restored
-only after explicit activation. Missing broker offsets must remain missing;
+The pinned coordinator's automatic commits stay disabled in maintenance mode,
+including after activation and during rebalances. While running, the poll owner
+checkpoints accepted offsets only at a boundary with no active handlers or
+pending required output. A reported commit failure blocks intake. An outstanding
+commit prevents another checkpoint or final drain commit. This does
+not make output and Kafka commits atomic: a crash after persistence but before
+the broker commit can replay output. Missing broker offsets must remain missing;
 startup must not manufacture a recovery boundary from a reset position.
 The `startup` receipt reports readiness, a local membership epoch, and consumer
 positions. These positions are not acknowledged commit receipts. Independently

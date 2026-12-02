@@ -5,6 +5,7 @@ from typing import Any
 import gevent
 from kafka import OffsetAndMetadata, TopicPartition
 from osprey.worker.sinks.output_handoff import OutputHandoff, SourcePosition
+from osprey.worker.sinks.sink import input_stream as input_stream_module
 from osprey.worker.sinks.sink.input_stream import KafkaInputStream
 
 
@@ -201,3 +202,175 @@ def test_pending_outputs_prevent_final_offset_commit() -> None:
         assert consumer.commits == 0
     finally:
         waiting.kill()
+
+
+def test_active_checkpoint_waits_for_handler_and_output_receipts() -> None:
+    handoff = OutputHandoff(enabled=True)
+    consumer = Consumer(record())
+    partition = TopicPartition('actions', 0)
+    consumer._subscription.all_consumed_offsets = lambda: {partition: OffsetAndMetadata(43, '')}
+    requests = []
+    consumer.commit_async = lambda **request: requests.append(request)
+    stream = KafkaInputStream(consumer)
+    stream.configure_handoff(handoff)
+    context = next(stream)
+    stream._checkpoint_completed_outputs()
+    assert requests == []
+    handoff.set_pending_output(bytes_pending=1, batches_pending=1)
+    with context:
+        context.set_disposition('completed')
+    stream._checkpoint_completed_outputs()
+    assert requests == []
+    assert consumer._coordinator.config['enable_auto_commit'] is False
+
+    handoff.set_pending_output(bytes_pending=0, batches_pending=0)
+    stream._checkpoint_completed_outputs()
+    stream._checkpoint_completed_outputs()
+    assert len(requests) == 1
+    assert requests[0]['offsets'][partition].offset == 43
+    requests[0]['callback'](requests[0]['offsets'], RuntimeError('commit failed'))
+    stream._checkpoint_completed_outputs()
+    assert len(requests) == 1
+    assert 'offset_commit_failed' in handoff.snapshot()['blocked_reasons']
+
+
+def test_steady_checkpoint_tracks_each_partition_and_waits_for_broker_ack() -> None:
+    handoff = OutputHandoff(enabled=True)
+    consumer = Consumer(record())
+    first, second = TopicPartition('actions', 0), TopicPartition('actions', 1)
+    consumer.assigned.add(second)
+    consumer._subscription.all_consumed_offsets = lambda: {
+        first: OffsetAndMetadata(43, ''),
+        second: OffsetAndMetadata(17, ''),
+    }
+    request: dict[str, Any] = {}
+    consumer.commit_async = lambda **kwargs: request.update(kwargs)
+    stream = KafkaInputStream(consumer)
+    stream.configure_handoff(handoff, steady_state=True)
+    context = next(stream)
+    with context as action:
+        assert handoff.source_for_action(action) == SourcePosition('actions', 0, 42)
+        context.set_disposition('completed')
+    stream._checkpoint_completed_outputs()
+    assert request['offsets'] == {first: OffsetAndMetadata(43, '')}
+    assert stream._checkpoint_started is not None
+    request['callback'](request['offsets'], None)
+    assert stream._checkpoint_started is None
+    consumer.listener.on_partitions_revoked(consumer.assigned)
+    consumer.listener.on_partitions_assigned({second})
+    assert handoff.admission_open
+
+
+def test_steady_rebalance_blocks_when_output_never_settles(monkeypatch: Any) -> None:
+    monkeypatch.setattr(input_stream_module, 'REVOKE_SETTLE_SECONDS', 0.05)
+    handoff = OutputHandoff(enabled=True, tolerate_record_failures=True)
+    consumer = Consumer(record())
+    stream = KafkaInputStream(consumer)
+    stream.configure_handoff(handoff, steady_state=True)
+    context = next(stream)
+    with context:
+        handoff.set_pending_output(bytes_pending=1, batches_pending=1)
+        context.set_disposition('completed')
+    consumer.listener.on_partitions_revoked(consumer.assigned)
+    assert 'membership_changed' in handoff.snapshot()['blocked_reasons']
+
+
+def test_steady_revoke_settles_output_and_commits_before_release() -> None:
+    handoff = OutputHandoff(enabled=True, tolerate_record_failures=True)
+    consumer = Consumer(record())
+    commits: list[Any] = []
+    consumer._subscription.all_consumed_offsets = lambda: {TopicPartition('actions', 0): OffsetAndMetadata(43, '')}
+    consumer.commit = lambda offsets: commits.append(offsets)
+    consumer.commit_async = lambda **kwargs: None
+    owner = object()
+    flushes: list[bool] = []
+
+    def flush() -> None:
+        flushes.append(True)
+        gevent.spawn_later(0.01, handoff.set_pending_output, bytes_pending=0, batches_pending=0, owner=owner)
+
+    handoff.register_flusher(flush)
+    stream = KafkaInputStream(consumer)
+    stream.configure_handoff(handoff, steady_state=True)
+    context = next(stream)
+    with context:
+        handoff.set_pending_output(bytes_pending=1, batches_pending=1, owner=owner)
+        context.set_disposition('completed')
+    consumer.listener.on_partitions_revoked(consumer.assigned)
+    assert flushes
+    assert commits == [{TopicPartition('actions', 0): OffsetAndMetadata(43, '')}]
+    consumer.listener.on_partitions_assigned(consumer.assigned)
+    assert handoff.snapshot()['state'] == 'running'
+    assert stream._accepted_next_offsets == {}
+
+
+def test_steady_failed_record_settles_without_blocking() -> None:
+    handoff = OutputHandoff(enabled=True, tolerate_record_failures=True)
+    stream = KafkaInputStream(Consumer(record()))
+    stream.configure_handoff(handoff, steady_state=True)
+    context = next(stream)
+    with context:
+        context.set_disposition('failed')
+    snapshot = handoff.snapshot()
+    assert snapshot['state'] == 'running'
+    assert snapshot['tolerated'] == {'classification_failed': 1}
+
+
+def test_steady_malformed_record_is_logged_and_settled() -> None:
+    handoff = OutputHandoff(enabled=True, tolerate_record_failures=True)
+    consumer = Consumer(record(b'not json'))
+    consumer._subscription.all_consumed_offsets = lambda: {TopicPartition('actions', 0): OffsetAndMetadata(43, '')}
+    consumer.commit_async = lambda **kwargs: kwargs['callback'](kwargs['offsets'], None)
+    stream = KafkaInputStream(consumer)
+    stream.configure_handoff(handoff, steady_state=True)
+    poller = gevent.spawn(next, stream)
+    gevent.sleep(0.05)
+    poller.kill()
+    snapshot = handoff.snapshot()
+    assert snapshot['state'] == 'running'
+    assert snapshot['active'] == 0
+    assert snapshot['tolerated'] == {'invalid_source_record': 1, 'classification_failed': 1}
+
+
+def test_maintenance_still_blocks_on_failed_record() -> None:
+    handoff = OutputHandoff(enabled=True)
+    stream = KafkaInputStream(Consumer(record()))
+    stream.configure_handoff(handoff)
+    context = next(stream)
+    with context:
+        context.set_disposition('failed')
+    assert 'classification_failed' in handoff.snapshot()['blocked_reasons']
+
+
+def test_steady_mode_accepts_latest_offset_reset() -> None:
+    consumer = Consumer(record())
+    consumer.config['auto_offset_reset'] = 'latest'
+    consumer._subscription.has_default_offset_reset_policy = lambda: True
+    KafkaInputStream(consumer).configure_handoff(OutputHandoff(enabled=True), steady_state=True)
+    maintenance = Consumer(record())
+    maintenance.config['auto_offset_reset'] = 'latest'
+    try:
+        KafkaInputStream(maintenance).configure_handoff(OutputHandoff(enabled=True))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('maintenance must keep automatic offset reset disabled')
+
+
+def test_barrier_requests_flush_once_handlers_finish() -> None:
+    handoff = OutputHandoff(enabled=True, tolerate_record_failures=True)
+    consumer = Consumer(record())
+    consumer.commit_async = lambda **kwargs: None
+    flushes: list[bool] = []
+    handoff.register_flusher(lambda: flushes.append(True))
+    stream = KafkaInputStream(consumer)
+    stream.configure_handoff(handoff, steady_state=True)
+    context = next(stream)
+    with context:
+        handoff.set_pending_output(bytes_pending=1, batches_pending=1)
+        context.set_disposition('completed')
+    stream._checkpoint_started -= 2  # the one-second intake window has elapsed
+    poller = gevent.spawn(next, stream)
+    gevent.sleep(0.05)
+    poller.kill()
+    assert flushes

@@ -24,7 +24,13 @@ class OutputHandoff:
     Rows and immutable insert payloads remain owned by the output sink.
     """
 
-    def __init__(self, *, enabled: bool = False, max_pending_bytes: int = 16 * 1024 * 1024):
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        max_pending_bytes: int = 16 * 1024 * 1024,
+        tolerate_record_failures: bool = False,
+    ):
         if max_pending_bytes <= 0:
             raise ValueError('positive output capacity required')
         self.enabled = enabled
@@ -45,6 +51,12 @@ class OutputHandoff:
         self._pending_deliveries = 0
         self._delivery_bytes = 0
         self._reasons: set[str] = set()
+        # Always-on checkpoints keep the pre-existing per-record policy: a
+        # record whose rules or side-effect sinks fail is logged and settled,
+        # never replayed forever. Only lost ClickHouse rows block.
+        self.tolerate_record_failures = tolerate_record_failures
+        self._tolerated: Counter[str] = Counter()
+        self._flushers: list[Any] = []
 
     def _admission_open(self) -> bool:
         return not self.enabled or (
@@ -177,7 +189,25 @@ class OutputHandoff:
             self._finished[disposition] += 1
             self._actions = {key: binding for key, binding in self._actions.items() if binding[1] != position}
             if disposition == 'failed':
-                self._block('classification_failed')
+                if self.tolerate_record_failures:
+                    self._tolerated['classification_failed'] += 1
+                else:
+                    self._block('classification_failed')
+
+    def record_failure(self, reason: str) -> None:
+        """A per-record failure that loses no ClickHouse row."""
+        if self.tolerate_record_failures:
+            with self._lock:
+                self._tolerated[reason] += 1
+            return
+        self.block(reason)
+
+    def register_flusher(self, flush: Any) -> None:
+        self._flushers.append(flush)
+
+    def request_flush(self) -> None:
+        for flush in self._flushers:
+            flush()
 
     def set_pending_output(self, *, bytes_pending: int, batches_pending: int, owner: object = None) -> None:
         if bytes_pending < 0 or batches_pending < 0:
@@ -251,4 +281,5 @@ class OutputHandoff:
                 'pending_batches': self._pending_batches,
                 'pending_deliveries': self._pending_deliveries,
                 'blocked_reasons': sorted(self._reasons),
+                'tolerated': dict(self._tolerated),
             }
