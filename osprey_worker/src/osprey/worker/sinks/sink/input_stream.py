@@ -448,10 +448,14 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         self._activation_epoch: int | None = None
         self._checkpoint_pending = False
         self._checkpointed_offsets: dict[Any, Any] = {}
+        self._steady_state = False
+        self._checkpoint_started: float | None = None
         self._startup_positions: dict[Any, Any] = {}
         self._startup_position_epoch = -1
 
-    def configure_handoff(self, handoff: OutputHandoff, *, start_paused: bool = False) -> None:
+    def configure_handoff(
+        self, handoff: OutputHandoff, *, start_paused: bool = False, steady_state: bool = False
+    ) -> None:
         if not handoff.enabled:
             return
         if self._iterator is not None or self._handoff is not None:
@@ -464,6 +468,7 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         ):
             raise ValueError('maintenance requires automatic offset reset to be disabled (none)')
         self._handoff = handoff
+        self._steady_state = steady_state
         # Kafka's periodic and rebalance commits use the consumed cursor, not
         # the output receipts. Only explicit checkpoints may advance it.
         self._consumer._coordinator.config['enable_auto_commit'] = False
@@ -474,18 +479,30 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         class Listener(ConsumerRebalanceListener):  # type: ignore[misc]  # Pinned kafka-python has no type metadata.
             def on_partitions_revoked(self, partitions):
                 if stream._assignment_seen and partitions:
-                    handoff.membership_changed()
+                    stream._on_handoff_membership_change(handoff)
                 stream._membership_epoch += 1
 
             def on_partitions_assigned(self, partitions):
                 if stream._assignment_seen:
-                    handoff.membership_changed()
+                    stream._on_handoff_membership_change(handoff)
                 stream._assignment_seen = True
                 stream._membership_epoch += 1
                 if not handoff.admission_open and partitions:
                     stream._consumer.pause(*partitions)
 
         self._consumer.subscribe(topics=sorted(self._consumer.subscription()), listener=Listener())
+
+    def _on_handoff_membership_change(self, handoff: OutputHandoff) -> None:
+        if (
+            self._steady_state
+            and handoff.snapshot()['state'] == 'running'
+            and self._checkpoint_started is None
+            and not self._checkpoint_pending
+        ):
+            self._accepted_next_offsets.clear()
+            self._checkpointed_offsets.clear()
+            return
+        handoff.membership_changed()
 
     @property
     def holding(self) -> bool:
@@ -587,6 +604,9 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
                 handoff.block('offset_commit_failed')
             else:
                 self._checkpointed_offsets = offsets
+                if self._steady_state:
+                    self._accepted_next_offsets.clear()
+                    self._checkpoint_started = None
 
         try:
             self._consumer.commit_async(offsets=offsets, callback=committed)
@@ -657,6 +677,9 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         finally:
             self._consumer_lock.release()
 
+    def handoff_commit_confirmed(self) -> bool:
+        return self._commit_state == 'confirmed'
+
     def handoff_offsets(self) -> list[dict[str, Any]]:
         return [
             {'topic': partition.topic, 'partition': partition.partition, 'next_offset': value.offset}
@@ -669,7 +692,13 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
         while True:
             with self._consumer_lock:
                 self._checkpoint_completed_outputs()
-                held = not handoff.admission_open
+                # Bound an intake window so continuous traffic cannot starve
+                # checkpoints. Continue polling paused partitions for membership.
+                checkpoint_barrier = self._steady_state and (
+                    self._checkpoint_pending
+                    or (self._checkpoint_started is not None and time.monotonic() - self._checkpoint_started >= 1)
+                )
+                held = not handoff.admission_open or checkpoint_barrier
                 self._held = held
                 assignment = self._consumer.assignment()
                 if held:
@@ -696,6 +725,8 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
                 handoff.accept_poll_result(positions)
                 for position in positions:
                     self._accepted_next_offsets[(position.topic, position.partition)] = position.offset + 1
+                if positions and self._steady_state and self._checkpoint_started is None:
+                    self._checkpoint_started = time.monotonic()
                 self._last_membership_poll = time.monotonic()
                 self._held = held
                 assignment = set(self._consumer.assignment())

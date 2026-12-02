@@ -231,3 +231,43 @@ def test_active_checkpoint_waits_for_handler_and_output_receipts() -> None:
     stream._checkpoint_completed_outputs()
     assert len(requests) == 1
     assert 'offset_commit_failed' in handoff.snapshot()['blocked_reasons']
+
+
+def test_steady_checkpoint_tracks_each_partition_and_waits_for_broker_ack() -> None:
+    handoff = OutputHandoff(enabled=True)
+    consumer = Consumer(record())
+    first, second = TopicPartition('actions', 0), TopicPartition('actions', 1)
+    consumer.assigned.add(second)
+    consumer._subscription.all_consumed_offsets = lambda: {
+        first: OffsetAndMetadata(43, ''),
+        second: OffsetAndMetadata(17, ''),
+    }
+    request: dict[str, Any] = {}
+    consumer.commit_async = lambda **kwargs: request.update(kwargs)
+    stream = KafkaInputStream(consumer)
+    stream.configure_handoff(handoff, steady_state=True)
+    context = next(stream)
+    with context as action:
+        assert handoff.source_for_action(action) == SourcePosition('actions', 0, 42)
+        context.set_disposition('completed')
+    stream._checkpoint_completed_outputs()
+    assert request['offsets'] == {first: OffsetAndMetadata(43, '')}
+    assert stream._checkpoint_started is not None
+    request['callback'](request['offsets'], None)
+    assert stream._checkpoint_started is None
+    consumer.listener.on_partitions_revoked(consumer.assigned)
+    consumer.listener.on_partitions_assigned({second})
+    assert handoff.admission_open
+
+
+def test_steady_rebalance_blocks_with_uncheckpointed_output() -> None:
+    handoff = OutputHandoff(enabled=True)
+    consumer = Consumer(record())
+    stream = KafkaInputStream(consumer)
+    stream.configure_handoff(handoff, steady_state=True)
+    context = next(stream)
+    with context:
+        handoff.set_pending_output(bytes_pending=1, batches_pending=1)
+        context.set_disposition('completed')
+    consumer.listener.on_partitions_revoked(consumer.assigned)
+    assert 'membership_changed' in handoff.snapshot()['blocked_reasons']

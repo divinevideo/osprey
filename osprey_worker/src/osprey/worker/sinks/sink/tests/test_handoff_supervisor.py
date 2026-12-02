@@ -70,3 +70,60 @@ def test_deadline_blocks_without_cancelling_ongoing_output() -> None:
     gevent.sleep(0)
     assert complete.is_set()
     assert not handoff.snapshot()['local_drained']
+
+
+def _steady_input(confirmed: bool) -> SimpleNamespace:
+    return SimpleNamespace(
+        holding=True,
+        request_handoff_commit=lambda: True,
+        handoff_commit_confirmed=lambda: confirmed,
+        handoff_offsets=lambda: [],
+        handoff_startup_status=lambda: {},
+    )
+
+
+def test_steady_supervisor_exits_nonzero_when_blocked() -> None:
+    handoff = OutputHandoff(enabled=True)
+    exits: list[int] = []
+    supervisor = HandoffSupervisor(
+        handoff,
+        _steady_input(False),
+        SimpleNamespace(stop=lambda: None),
+        emit=lambda _: None,
+        exit_process=exits.append,
+    )
+    supervisor.tick()
+    assert exits == []
+    handoff.block('offset_commit_failed')
+    supervisor.tick()
+    assert exits == [1]
+
+
+def test_steady_supervisor_exits_cleanly_only_after_drain_commit_is_confirmed() -> None:
+    handoff = OutputHandoff(enabled=True)
+    handoff.request_drain()
+    exits: list[int] = []
+    unconfirmed = HandoffSupervisor(
+        handoff,
+        _steady_input(False),
+        SimpleNamespace(stop=lambda: None),
+        emit=lambda _: None,
+        exit_process=exits.append,
+    )
+    unconfirmed.tick()
+    assert exits == []
+    confirmed = HandoffSupervisor(
+        handoff, _steady_input(True), SimpleNamespace(stop=lambda: None), emit=lambda _: None, exit_process=exits.append
+    )
+    confirmed.tick()
+    assert exits == [0]
+
+
+def test_maintenance_supervisor_never_exits_a_blocked_worker() -> None:
+    handoff = OutputHandoff(enabled=True)
+    handoff.block('offset_commit_failed')
+    supervisor = HandoffSupervisor(
+        handoff, _steady_input(True), SimpleNamespace(stop=lambda: None), emit=lambda _: None
+    )
+    supervisor.tick()
+    assert handoff.snapshot()['state'] == 'blocked'

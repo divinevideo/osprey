@@ -16,8 +16,10 @@ from osprey.worker.sinks.input_stream_chooser import get_rules_sink_input_stream
 
 gevent_config.track_greenlet_tree = False
 
+import math
 import multiprocessing
 import os
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from typing import Optional, Set, TextIO, cast
 
@@ -50,6 +52,7 @@ from osprey.worker.sinks.handoff_supervisor import HandoffSupervisor
 from osprey.worker.sinks.output_handoff import OutputHandoff
 from osprey.worker.sinks.sink.base_sink import BaseSink, PooledSink
 from osprey.worker.sinks.sink.bulk_label_sink import BulkLabelSink
+from osprey.worker.sinks.sink.clickhouse_output_sink import DEFAULT_FLUSH_INTERVAL_SECONDS
 from osprey.worker.sinks.sink.input_stream import KafkaInputStream, PostgresInputStream
 from osprey.worker.sinks.sink.osprey_coordinator_input_stream import OspreyCoordinatorInputStream
 from osprey.worker.sinks.sink.rules_sink import RulesSink
@@ -58,6 +61,13 @@ from osprey.worker.sinks.utils.kafka import PatchedKafkaConsumer
 LOGGER = get_logger()
 
 CONFIG_SENTRY_OTHER_SINKS_DSN = 'SENTRY_OTHER_SINKS_DSN'
+
+
+def _exit_after_checkpoint(code: int) -> None:
+    # Skip interpreter teardown: atexit and sink stop() hooks could flush rows
+    # whose Kafka records were never checkpointed, or block the exit.
+    sys.stdout.flush()
+    os._exit(code)
 
 
 def init_config() -> Config:
@@ -148,21 +158,29 @@ def run_rules_sink(
         raise NotImplementedError(f'{input_stream_source_string} is not a valid input stream source.')
 
     input_stream = get_rules_sink_input_stream(input_stream_source)
+    persistent_checkpoints = isinstance(input_stream, KafkaInputStream) and config.get_bool(
+        'OSPREY_CLICKHOUSE_OUTPUT_SINK', False
+    )
+    if persistent_checkpoints and not handoff_enabled:
+        flush_interval = config.get_float('OSPREY_CLICKHOUSE_FLUSH_INTERVAL_SECONDS', DEFAULT_FLUSH_INTERVAL_SECONDS)
+        if not math.isfinite(flush_interval) or flush_interval <= 0:
+            raise ValueError('Kafka output checkpoints require a positive ClickHouse flush interval')
     output_sink = bootstrap_output_sinks(config=config)
     handoff = None
-    if handoff_enabled:
+    if handoff_enabled or persistent_checkpoints:
         if not isinstance(input_stream, KafkaInputStream) or kafka.__version__ != '1.4.7':
             raise RuntimeError('maintenance requires the reviewed Kafka input implementation')
         handoff = OutputHandoff(
             enabled=True, max_pending_bytes=config.get_int('OSPREY_MIGRATION_MAX_PENDING_BYTES', 16 * 1024 * 1024)
         )
         output_sink.configure_handoff(handoff)
-        input_stream.configure_handoff(handoff, start_paused=start_paused)
+        input_stream.configure_handoff(handoff, start_paused=start_paused, steady_state=not handoff_enabled)
         supervisor = HandoffSupervisor(
             handoff,
             input_stream,
             output_sink,
             deadline_seconds=config.get_int('OSPREY_MIGRATION_DRAIN_DEADLINE_SECONDS', 120),
+            exit_process=None if handoff_enabled else _exit_after_checkpoint,
         )
         # Signal callbacks only close admission. Accepted work is joined and
         # flushed by the held supervisor, never from a signal callback.

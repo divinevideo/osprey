@@ -3,7 +3,22 @@
 `run-rules-sink` has an opt-in maintenance mode. It closes Kafka admission,
 finishes accepted classifications and required output, and remains alive while
 reporting local accounting. This does not change rules, make remote effects
-transactional, change steady-state Kafka commits, or authorize a database switch.
+transactional, or authorize a database switch.
+
+For Kafka input with ClickHouse output, steady-state execution also requires
+explicit output checkpoints and disables automatic offset reset. It accepts work
+immediately, without a maintenance flag or activation signal. After at most a
+one-second admission window (plus any poll already in flight), it pauses intake
+to let handlers and output settle while continuing broker membership polls.
+It requires a positive ClickHouse flush interval. A membership change with
+uncheckpointed work blocks the worker rather than checkpointing a stale
+assignment; an idle rebalance can continue. In steady state a blocked worker
+exits nonzero without flushing, so Kubernetes restarts it from the last settled
+checkpoint and the unsettled records are processed again. SIGTERM drains:
+admission closes, accepted work and the ClickHouse buffer flush, the offsets are
+committed, and the process exits zero once the broker confirms the commit. Never
+reset offsets to clear a crash loop. This remains at-least-once delivery across
+Kafka and ClickHouse, not a transaction.
 
 The default is off. Set `OSPREY_MIGRATION_HANDOFF=true` only in a reviewed,
 measured maintenance configuration using Kafka input. The implementation requires
