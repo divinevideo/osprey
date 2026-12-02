@@ -41,8 +41,9 @@ from typing_extensions import Protocol
 
 logger = get_logger()
 
-# Bounded by the group's rebalance timeout (max_poll_interval_ms, 300 s by default).
-REVOKE_SETTLE_SECONDS = 20.0
+# The revoke callback holds the coordinator lock, so no heartbeats are sent while
+# it waits. Stay inside the default 10 s session timeout minus one 3 s heartbeat.
+REVOKE_SETTLE_SECONDS = 6.0
 
 _T = TypeVar('_T', covariant=True)
 _PydanticModelT = TypeVar('_PydanticModelT', bound=BaseModel, covariant=True)
@@ -731,6 +732,10 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
 
     def handoff_commit_confirmed(self) -> bool:
         return self._commit_state == 'confirmed'
+
+    def handoff_owns_nothing(self) -> bool:
+        """No partitions and nothing ever accepted: a drain has nothing to commit."""
+        return not self._consumer.assignment() and not self._accepted_next_offsets
 
     def handoff_offsets(self) -> list[dict[str, Any]]:
         return [

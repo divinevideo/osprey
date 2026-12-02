@@ -73,7 +73,17 @@ class HandoffSupervisor:
         if self._exit_process is not None:
             if status['state'] == 'blocked':
                 self._exit_process(1)
-            elif status['state'] != 'running' and self._input.handoff_commit_confirmed():
+            elif status['state'] != 'running' and (
+                self._input.handoff_commit_confirmed()
+                or (
+                    status['state'] == 'draining'
+                    and not any(
+                        status[key]
+                        for key in ('active', 'poll_active', 'pending_bytes', 'pending_batches', 'pending_deliveries')
+                    )
+                    and self._input.handoff_owns_nothing()
+                )
+            ):
                 self._exit_process(0)
 
     def run(self) -> None:

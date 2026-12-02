@@ -17,7 +17,8 @@ Per-record failures keep the existing policy: a record whose rules, decoding or
 side-effect sinks fail is logged and settled, never replayed forever. A lost or
 unconfirmed ClickHouse insert blocks the worker instead. On a partition
 revocation the worker first lets accepted work settle and commits it, then
-releases the partitions; if that cannot finish within 20 seconds it blocks.
+releases the partitions; if that cannot finish within 6 seconds (inside the
+default 10 second group session timeout) it blocks.
 In steady state a blocked worker exits nonzero without flushing, so Kubernetes
 restarts it from the last settled checkpoint and the unsettled records are
 processed again. SIGTERM drains: admission closes, accepted work and the
