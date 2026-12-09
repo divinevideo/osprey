@@ -1,0 +1,70 @@
+{
+  "stack": "python",
+  "instance": "standard-2",
+  "lockfiles": [],
+  "timeoutMs": 120000,
+  "checks": [
+    {
+      "name": "ruff-format",
+      "command": "ruff format --check --no-cache osprey_rpc example_plugins divine tests",
+      "paths": [
+        "osprey_rpc/**",
+        "example_plugins/**",
+        "divine/**",
+        "tests/**",
+        "pyproject.toml"
+      ],
+      "timeoutMs": 60000
+    },
+    {
+      "name": "ruff-check",
+      "command": "ruff check --no-cache osprey_rpc osprey_worker example_plugins divine tests",
+      "paths": [
+        "osprey_rpc/**",
+        "osprey_worker/**",
+        "example_plugins/**",
+        "divine/**",
+        "tests/**",
+        "pyproject.toml"
+      ],
+      "timeoutMs": 60000
+    }
+  ],
+  "rules": [
+    {
+      "path": "AGENTS.md",
+      "description": "Repository structure, fork discipline, security notes, and Conventional Commit PR guardrails"
+    },
+    {
+      "path": ".coding-box/rules.md",
+      "description": "Coding-Box Python/uv scope, CI-only gates, and protected manifest/lockfile handling"
+    },
+    {
+      "path": "docs/DEVELOPMENT.md",
+      "paths": [
+        "osprey_worker/**",
+        "osprey_rpc/**",
+        "example_plugins/**",
+        "divine/**",
+        "tests/**",
+        "pyproject.toml",
+        "uv.lock"
+      ],
+      "description": "Local Osprey worker, coordinator, and plugin development workflow"
+    }
+  ],
+  "protectedTestPaths": [
+    ".pre-commit-config.yaml",
+    "pyproject.toml",
+    "uv.lock",
+    "osprey_rpc/pyproject.toml",
+    "osprey_worker/pyproject.toml",
+    "example_plugins/pyproject.toml",
+    "osprey_ui/package.json",
+    "osprey_ui/package-lock.json",
+    "osprey_coordinator/Cargo.toml",
+    "osprey_coordinator/Cargo.lock",
+    "AGENTS.md",
+    "docs/DEVELOPMENT.md"
+  ]
+}
