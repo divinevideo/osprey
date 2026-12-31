@@ -694,7 +694,7 @@ class KafkaInputStream(BaseInputStream[BaseAckingContext[Action]]):
                 return False
             assignment = set(self._consumer.assignment())
             epoch = self._membership_epoch
-            # Pinned kafka-python 1.4.7 uses this metadata-only snapshot for its
+            # Pinned kafka-python 2.3.2 uses this metadata-only snapshot for its
             # own automatic commits. position() may block fetching a position;
             # never interrupt membership service with that network operation.
             offsets = dict(self._consumer._subscription.all_consumed_offsets())

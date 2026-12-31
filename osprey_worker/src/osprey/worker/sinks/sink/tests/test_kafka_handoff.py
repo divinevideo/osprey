@@ -21,7 +21,7 @@ class Consumer:
         self._coordinator = SimpleNamespace(config={'enable_auto_commit': True})
         self._subscription = SimpleNamespace(
             has_default_offset_reset_policy=lambda: False,
-            all_consumed_offsets=lambda: {p: OffsetAndMetadata(42, '') for p in self.assigned},
+            all_consumed_offsets=lambda: {p: OffsetAndMetadata(42, '', -1) for p in self.assigned},
         )
 
     def subscription(self) -> set[str]:
@@ -140,7 +140,7 @@ def commit_fixture() -> tuple[Any, Any, Any, Any]:
     consumer._subscription = SimpleNamespace(
         has_default_offset_reset_policy=lambda: False,
         all_consumed_offsets=lambda: {
-            TopicPartition('actions', 0): OffsetAndMetadata(42, ''),
+            TopicPartition('actions', 0): OffsetAndMetadata(42, '', -1),
         },
     )
     consumer.commit_callback = None
@@ -208,7 +208,7 @@ def test_active_checkpoint_waits_for_handler_and_output_receipts() -> None:
     handoff = OutputHandoff(enabled=True)
     consumer = Consumer(record())
     partition = TopicPartition('actions', 0)
-    consumer._subscription.all_consumed_offsets = lambda: {partition: OffsetAndMetadata(43, '')}
+    consumer._subscription.all_consumed_offsets = lambda: {partition: OffsetAndMetadata(43, '', -1)}
     requests = []
     consumer.commit_async = lambda **request: requests.append(request)
     stream = KafkaInputStream(consumer)
@@ -240,8 +240,8 @@ def test_steady_checkpoint_tracks_each_partition_and_waits_for_broker_ack() -> N
     first, second = TopicPartition('actions', 0), TopicPartition('actions', 1)
     consumer.assigned.add(second)
     consumer._subscription.all_consumed_offsets = lambda: {
-        first: OffsetAndMetadata(43, ''),
-        second: OffsetAndMetadata(17, ''),
+        first: OffsetAndMetadata(43, '', -1),
+        second: OffsetAndMetadata(17, '', -1),
     }
     request: dict[str, Any] = {}
     consumer.commit_async = lambda **kwargs: request.update(kwargs)
@@ -252,7 +252,7 @@ def test_steady_checkpoint_tracks_each_partition_and_waits_for_broker_ack() -> N
         assert handoff.source_for_action(action) == SourcePosition('actions', 0, 42)
         context.set_disposition('completed')
     stream._checkpoint_completed_outputs()
-    assert request['offsets'] == {first: OffsetAndMetadata(43, '')}
+    assert request['offsets'] == {first: OffsetAndMetadata(43, '', -1)}
     assert stream._checkpoint_started is not None
     request['callback'](request['offsets'], None)
     assert stream._checkpoint_started is None
@@ -279,7 +279,7 @@ def test_steady_revoke_settles_output_and_commits_before_release() -> None:
     handoff = OutputHandoff(enabled=True, tolerate_record_failures=True)
     consumer = Consumer(record())
     commits: list[Any] = []
-    consumer._subscription.all_consumed_offsets = lambda: {TopicPartition('actions', 0): OffsetAndMetadata(43, '')}
+    consumer._subscription.all_consumed_offsets = lambda: {TopicPartition('actions', 0): OffsetAndMetadata(43, '', -1)}
     consumer.commit = lambda offsets: commits.append(offsets)
     consumer.commit_async = lambda **kwargs: None
     owner = object()
@@ -298,7 +298,7 @@ def test_steady_revoke_settles_output_and_commits_before_release() -> None:
         context.set_disposition('completed')
     consumer.listener.on_partitions_revoked(consumer.assigned)
     assert flushes
-    assert commits == [{TopicPartition('actions', 0): OffsetAndMetadata(43, '')}]
+    assert commits == [{TopicPartition('actions', 0): OffsetAndMetadata(43, '', -1)}]
     consumer.listener.on_partitions_assigned(consumer.assigned)
     assert handoff.snapshot()['state'] == 'running'
     assert stream._accepted_next_offsets == {}
@@ -319,7 +319,7 @@ def test_steady_failed_record_settles_without_blocking() -> None:
 def test_steady_malformed_record_is_logged_and_settled() -> None:
     handoff = OutputHandoff(enabled=True, tolerate_record_failures=True)
     consumer = Consumer(record(b'not json'))
-    consumer._subscription.all_consumed_offsets = lambda: {TopicPartition('actions', 0): OffsetAndMetadata(43, '')}
+    consumer._subscription.all_consumed_offsets = lambda: {TopicPartition('actions', 0): OffsetAndMetadata(43, '', -1)}
     consumer.commit_async = lambda **kwargs: kwargs['callback'](kwargs['offsets'], None)
     stream = KafkaInputStream(consumer)
     stream.configure_handoff(handoff, steady_state=True)

@@ -14,7 +14,7 @@ def startup():
     consumer = Consumer(record())
     consumer._subscription = SimpleNamespace(
         has_default_offset_reset_policy=lambda: False,
-        all_consumed_offsets=lambda: {p: OffsetAndMetadata(42, '') for p in consumer.assigned},
+        all_consumed_offsets=lambda: {p: OffsetAndMetadata(42, '', -1) for p in consumer.assigned},
     )
     stream = KafkaInputStream(consumer)
     stream.configure_handoff(handoff, start_paused=True)
@@ -110,7 +110,7 @@ def test_activation_waits_for_complete_position_metadata_without_network_calls()
         gevent.sleep(0.02)
         assert handoff.snapshot()['state'] == 'paused'
         assert handoff.snapshot()['accepted'] == 0
-        positions.update({p: OffsetAndMetadata(42, '') for p in consumer.assigned})
+        positions.update({p: OffsetAndMetadata(42, '', -1) for p in consumer.assigned})
         context = waiting.get(timeout=1)
         with context:
             context.set_disposition('completed')
