@@ -206,6 +206,7 @@ pub async fn start_kafka_consumer(
                             {error = %e, ack_id = %ack_id, message_id = %message_id},
                             "[kafka] failed to decode message"
                         );
+                        metrics.async_classification_failure_decode.incr();
                         if let Err(nack_err) = consumer.nack(&message).await {
                             tracing::error!(
                                 {error = %nack_err, message_id = %message_id},

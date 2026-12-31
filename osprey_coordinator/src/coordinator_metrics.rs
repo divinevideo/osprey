@@ -48,6 +48,8 @@ define_metrics!(OspreyCoordinatorMetrics, [
     async_classification_result_ack => StaticCounter("async_classification_result", ["ack" => "true"]),
     // How many nacks for async actions
     async_classification_result_nack => StaticCounter("async_classification_result", ["ack" => "false"]),
+    // How many async messages failed to decode and were dropped before queueing
+    async_classification_failure_decode => StaticCounter("async_classification_failure", ["error" => "decode"]),
 
     // Time it took to send a message to the Async-Channel priority queue
     priority_queue_send_time_async => StaticHistogram("priority_queue_send_time", ["type" => "async"]),

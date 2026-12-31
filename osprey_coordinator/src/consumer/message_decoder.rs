@@ -44,6 +44,39 @@ pub async fn decode_proto_message(
     })
 }
 
+/// Coerces a producer-supplied action id to `u64`.
+///
+/// Producers disagree on the id field's type: Pub/Sub-style actions carry a
+/// string id, Kafka input-stream actions an integer `action_id`. Both forms
+/// are accepted here so a message is never dropped over the id's JSON type.
+fn coerce_action_id(id: Option<Value>) -> Result<Option<u64>> {
+    match id {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) => id
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| anyhow!("invalid action id {id:?}: expected a u64 string")),
+        Some(Value::Number(id)) => id
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| anyhow!("invalid action id {id}: expected an unsigned integer")),
+        Some(other) => Err(anyhow!("invalid action id {other}: expected a string or integer")),
+    }
+}
+
+/// Decodes the JSON action format of the non-proto input streams.
+///
+/// Two payload shapes share this decoder:
+/// - a MsgPack-wrapped JSON document (`{"id": "123", "name": ..., "data":
+///   ...}`), which is what Pub/Sub-style producers publish, and
+/// - the raw JSON envelope published to the Kafka input stream
+///   (`{"send_time": ..., "data": {"action_id": 123, "action_name": ...,
+///   "data": ...}}`), whose nested action carries an integer action id.
+///
+/// The Kafka envelope must be decoded from the raw bytes instead of through
+/// MsgPack: its leading `{` byte is a MsgPack positive fixint, so the
+/// MsgPack-only path used to fail with "cannot use int as string" and drop
+/// every one of these messages.
 pub async fn decode_msgpack_json_message(
     message_data: &[u8],
     ack_id: u64,
@@ -54,16 +87,34 @@ pub async fn decode_msgpack_json_message(
     use msgpack_simple::MsgPack;
 
     #[derive(Deserialize, Debug)]
-    struct MsgpackAction {
-        id: Option<String>,
+    struct Action {
+        // `action_id` and `action_name` are the Kafka input-stream spellings of
+        // `id` and `name`; the id is coerced to u64 by `coerce_action_id`.
+        #[serde(default, alias = "action_id")]
+        id: Option<Value>,
+        #[serde(alias = "action_name")]
         name: String,
         data: Value,
+        #[serde(default)]
         secret_data: Option<Value>,
     }
 
-    let decoded = MsgPack::parse(message_data)?;
-    let decoded = decoded.as_string()?;
-    let action: MsgpackAction = serde_json::from_str(decoded.as_str())?;
+    // The Kafka input-stream envelope wraps the action in a `data` object.
+    // `send_time` is ignored in favour of the message timestamp.
+    #[derive(Deserialize, Debug)]
+    struct KafkaStreamMessage {
+        data: Action,
+    }
+
+    let wrapped_json = match MsgPack::parse(message_data) {
+        Ok(decoded) => decoded.as_string().ok(),
+        Err(_) => None,
+    };
+
+    let action = match wrapped_json {
+        Some(action_json) => serde_json::from_str::<Action>(&action_json)?,
+        None => serde_json::from_slice::<KafkaStreamMessage>(message_data)?.data,
+    };
 
     let serde_json_vec = serde_json::to_vec(&action.data)?;
     let optional_secret_data = match &action.secret_data {
@@ -71,8 +122,8 @@ pub async fn decode_msgpack_json_message(
         _ => None,
     };
 
-    let action_id = match action.id {
-        Some(id) => id.parse::<u64>()?,
+    let action_id = match coerce_action_id(action.id)? {
+        Some(action_id) => action_id,
         None => {
             metrics.action_id_snowflake_generation_json.incr();
             snowflake_client.generate_id().await?
@@ -87,4 +138,161 @@ pub async fn decode_msgpack_json_message(
         secret_data: optional_secret_data,
         timestamp: Some(message_timestamp),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use msgpack_simple::MsgPack;
+    use prost_types::Timestamp;
+    use serde_json::{json, Value};
+
+    use super::decode_msgpack_json_message;
+    use crate::coordinator_metrics::OspreyCoordinatorMetrics;
+    use crate::proto::osprey_coordinator_action::{ActionData, SecretData};
+    use crate::proto::OspreyCoordinatorAction;
+    use crate::snowflake_client::SnowflakeClient;
+
+    fn snowflake_client() -> SnowflakeClient {
+        SnowflakeClient::new("http://localhost:8088".to_string())
+    }
+
+    fn json_action_data(action: &OspreyCoordinatorAction) -> Value {
+        let Some(ActionData::JsonActionData(data)) = action.action_data.as_ref() else {
+            panic!("expected json action data");
+        };
+        serde_json::from_slice(data).expect("action data should be valid JSON")
+    }
+
+    async fn decode(message_data: &[u8]) -> OspreyCoordinatorAction {
+        decode_msgpack_json_message(
+            message_data,
+            42,
+            Timestamp::default(),
+            &snowflake_client(),
+            &OspreyCoordinatorMetrics::new(),
+        )
+        .await
+        .expect("action should decode")
+    }
+
+    #[tokio::test]
+    async fn test_decode_msgpack_wrapped_json_action_with_string_id() {
+        let action_json = json!({
+            "id": "123456789",
+            "name": "guild_invite_created",
+            "data": {"char": "abc"},
+        });
+        let encoded = MsgPack::String(action_json.to_string()).encode();
+
+        let action = decode(&encoded).await;
+
+        assert_eq!(action.ack_id, 42);
+        assert_eq!(action.action_id, 123456789);
+        assert_eq!(action.action_name, "guild_invite_created");
+        assert_eq!(json_action_data(&action), json!({"char": "abc"}));
+        assert!(action.secret_data.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_decode_msgpack_wrapped_json_action_with_integer_id() {
+        let action_json = json!({
+            "id": 123456789,
+            "name": "guild_invite_created",
+            "data": {"char": "abc"},
+        });
+        let encoded = MsgPack::String(action_json.to_string()).encode();
+
+        let action = decode(&encoded).await;
+
+        assert_eq!(action.action_id, 123456789);
+        assert_eq!(action.action_name, "guild_invite_created");
+        assert_eq!(json_action_data(&action), json!({"char": "abc"}));
+    }
+
+    #[tokio::test]
+    async fn test_decode_kafka_input_stream_envelope_with_integer_action_id() {
+        // The envelope published to the Kafka input stream. Its leading `{`
+        // byte is a MsgPack positive fixint, which is what made the
+        // MsgPack-only decoder drop these messages as "cannot use int as
+        // string".
+        let message = json!({
+            "send_time": "2026-12-30T19:01:41Z",
+            "data": {
+                "action_id": 4711,
+                "action_name": "nostr_kind_1984",
+                "data": {
+                    "event_id": "event",
+                    "kind": 1984,
+                    "tags": [["report", "nudity"]],
+                },
+            },
+        });
+        let encoded = serde_json::to_vec(&message).expect("envelope should serialize");
+
+        let action = decode(&encoded).await;
+
+        assert_eq!(action.action_id, 4711);
+        assert_eq!(action.action_name, "nostr_kind_1984");
+        assert_eq!(
+            json_action_data(&action),
+            json!({"event_id": "event", "kind": 1984, "tags": [["report", "nudity"]]})
+        );
+        assert!(action.secret_data.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_decode_kafka_input_stream_envelope_with_string_action_id() {
+        let message = json!({
+            "send_time": "2026-12-30T19:01:41Z",
+            "data": {
+                "action_id": "4711",
+                "action_name": "nostr_kind_1985",
+                "data": {"label_value": "nudity"},
+                "secret_data": {"token": "secret"},
+            },
+        });
+        let encoded = serde_json::to_vec(&message).expect("envelope should serialize");
+
+        let action = decode(&encoded).await;
+
+        assert_eq!(action.action_id, 4711);
+        assert_eq!(action.action_name, "nostr_kind_1985");
+        assert_eq!(json_action_data(&action), json!({"label_value": "nudity"}));
+        match action.secret_data {
+            Some(SecretData::JsonSecretData(secret_data)) => {
+                let secret_data: Value = serde_json::from_slice(&secret_data).expect("valid JSON");
+                assert_eq!(secret_data, json!({"token": "secret"}));
+            }
+            _ => panic!("expected json secret data"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_decode_undecodable_message_fails() {
+        let snowflake = snowflake_client();
+        let metrics = OspreyCoordinatorMetrics::new();
+
+        // A MsgPack value that is neither a wrapped JSON document nor a raw
+        // JSON envelope.
+        let result = decode_msgpack_json_message(
+            &[0x93, 0x01, 0x02, 0x03],
+            42,
+            Timestamp::default(),
+            &snowflake,
+            &metrics,
+        )
+        .await;
+        assert!(result.is_err(), "msgpack array should not decode as an action");
+
+        // A JSON document that is not a Kafka input-stream envelope.
+        let result = decode_msgpack_json_message(
+            br#"{"send_time": "2026-12-30T19:01:41Z"}"#,
+            42,
+            Timestamp::default(),
+            &snowflake,
+            &metrics,
+        )
+        .await;
+        assert!(result.is_err(), "envelope without an action should not decode");
+    }
 }
