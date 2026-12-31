@@ -81,7 +81,7 @@ def run_native_three_members(bootstrap, start_offset=0):
         seed = PatchedKafkaConsumer(bootstrap_servers=[bootstrap], group_id=group, enable_auto_commit=False)
         try:
             seed.assign(partitions)
-            seed.commit({partition: OffsetAndMetadata(start_offset, '') for partition in partitions})
+            seed.commit({partition: OffsetAndMetadata(start_offset, '', -1) for partition in partitions})
         finally:
             seed.close(autocommit=False)
         baseline = admin.list_consumer_group_offsets(group, partitions=partitions)
@@ -204,7 +204,7 @@ def run_native_cancelled_startup(bootstrap):
         seed = PatchedKafkaConsumer(bootstrap_servers=[bootstrap], group_id=group, enable_auto_commit=False)
         try:
             seed.assign([partition])
-            seed.commit({partition: OffsetAndMetadata(2, '')})
+            seed.commit({partition: OffsetAndMetadata(2, '', -1)})
         finally:
             seed.close(autocommit=False)
         assert admin.list_consumer_group_offsets(group, partitions=[partition])[partition].offset == 2
@@ -292,7 +292,7 @@ def run_native_no_reset(bootstrap, committed_offset):
             seed = PatchedKafkaConsumer(bootstrap_servers=[bootstrap], group_id=group, enable_auto_commit=False)
             try:
                 seed.assign([partition])
-                seed.commit({partition: OffsetAndMetadata(committed_offset, '')})
+                seed.commit({partition: OffsetAndMetadata(committed_offset, '', -1)})
             finally:
                 seed.close(autocommit=False)
         config = SimpleNamespace(
@@ -325,7 +325,7 @@ def run_native_no_reset(bootstrap, committed_offset):
         assert not output.stops
         broker = admin.list_consumer_group_offsets(group, partitions=[partition])[partition].offset
         assert broker == committed_offset
-        assert consumer._subscription.all_consumed_offsets().get(partition, OffsetAndMetadata(-1, '')).offset == (
+        assert consumer._subscription.all_consumed_offsets().get(partition, OffsetAndMetadata(-1, '', -1)).offset == (
             committed_offset
         )
     finally:

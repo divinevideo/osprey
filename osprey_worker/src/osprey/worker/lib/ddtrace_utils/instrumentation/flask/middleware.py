@@ -1,16 +1,15 @@
 # Copied from https://github.com/DataDog/dd-trace-py/blob/v0.39.0/ddtrace/contrib/flask/middleware.py
 # In order to fix status_code bug
 import re
-import sys
 from typing import Any, Callable, Dict, List, Optional, Union
 
 import flask.templating
-from ddtrace import Span, Tracer
 from ddtrace.constants import ERROR_MSG, ERROR_TYPE
 from ddtrace.ext import SpanTypes, http
 from ddtrace.internal import compat
 from ddtrace.internal.logger import get_logger
 from ddtrace.propagation.http import HTTPPropagator
+from ddtrace.trace import Span, Tracer
 from flask import Flask, g, request, signals
 from osprey.worker.lib.ddtrace_utils.constants import SpanAttributes
 from osprey.worker.lib.ddtrace_utils.internal.globals import baggage_manager, baggage_propagator
@@ -28,6 +27,15 @@ def _redact_entity_ids_in_path(path: str) -> str:
     Returns the URL or path with numeric segments replaced with a single `?`.
     """
     return ENTITY_ID_IN_PATH_REGEX.sub('?', path)
+
+
+def _span_is_sampled(span: Span) -> bool:
+    """
+    Whether the span will be kept, matching the semantics of the ``Span.sampled``
+    property that ddtrace 3.0 removed: an undecided sampling priority keeps the span.
+    """
+    priority = span.context.sampling_priority
+    return priority is None or priority > 0
 
 
 class TraceMiddleware:
@@ -159,7 +167,7 @@ class TraceMiddleware:
                     local_baggage[SpanAttributes.API_VERSION] = api_version
 
                 if request.endpoint:
-                    local_baggage[SpanAttributes.RESOURCE] = compat.to_unicode(request.endpoint).lower()
+                    local_baggage[SpanAttributes.RESOURCE] = compat.ensure_text(request.endpoint).lower()
 
                 if request.method:
                     local_baggage[SpanAttributes.METHOD] = request.method
@@ -207,7 +215,7 @@ class TraceMiddleware:
 
     def _process_response(self, response: flask.Response) -> None:
         span = getattr(g, 'flask_datadog_span', None)
-        if not (span and span.sampled):
+        if not (span and _span_is_sampled(span)):
             return
 
         code: Union[str, int] = response.status_code if response else ''
@@ -219,7 +227,7 @@ class TraceMiddleware:
             code = int(code)
         except Exception:
             code = 0
-        span.set_tag(http.STATUS_CODE, code)
+        span.set_tag(http.STATUS_CODE, str(code))
 
     def _request_exception(self, *args: Any, **kwargs: Any) -> None:
         exception = kwargs.get('exception', None)
@@ -228,7 +236,7 @@ class TraceMiddleware:
             _set_error_on_span(span, exception)
 
     def _finish_span(self, span: Span, exception: Optional[Exception] = None) -> None:
-        if not span or not span.sampled:
+        if not span or not _span_is_sampled(span):
             return
 
         code: Union[int, str] = span.get_tag(http.STATUS_CODE) or 0
@@ -256,7 +264,7 @@ class TraceMiddleware:
             url = request.base_url or ''
 
         if url:
-            url = compat.to_unicode(url)
+            url = compat.ensure_text(url)
             if self.redact_entity_ids_in_urls:
                 url = _redact_entity_ids_in_path(url)
 
@@ -264,10 +272,10 @@ class TraceMiddleware:
         # See case https://github.com/DataDog/dd-trace-py/issues/353
         if span.resource == SPAN_NAME:
             resource = endpoint or str(code)
-            span.resource = compat.to_unicode(resource).lower()
+            span.resource = compat.ensure_text(resource).lower()
 
         span.set_tag(http.URL, url)
-        span.set_tag(http.STATUS_CODE, code)
+        span.set_tag(http.STATUS_CODE, str(code))
         span.set_tag(http.METHOD, method)
 
         span.finish()
@@ -278,8 +286,8 @@ def _set_error_on_span(span: Span, exception: Exception) -> None:
     # also get the exception from the sys.exc_info (and fill the error meta).
     # Since we aren't sure it always work/for insuring no BC break, keep
     # these lines which get overridden anyway.
-    span.set_tag(ERROR_TYPE, type(exception))
-    span.set_tag(ERROR_MSG, exception)
+    span.set_tag(ERROR_TYPE, str(type(exception)))
+    span.set_tag(ERROR_MSG, str(exception))
     # The provided `exception` object doesn't have a stack trace attached,
     # so attach the stack trace with `set_traceback`.
     span.set_traceback()
@@ -291,12 +299,7 @@ def _patch_render(tracer: Tracer) -> None:
     _render = flask.templating._render  # type: ignore[attr-defined]
 
     def _traced_render(template: Any, context: Any, app: Flask) -> Any:
-        # python-upgrade-compat: span_type has a different type in the later version of ddtrace
-        if sys.version_info < (3, 11):
-            span_type = SpanTypes.TEMPLATE.value
-        else:
-            span_type = SpanTypes.TEMPLATE
-        with tracer.trace('flask.template', span_type=span_type) as span:
+        with tracer.trace('flask.template', span_type=SpanTypes.TEMPLATE) as span:
             span.set_tag('flask.template', template.name or 'string')
             return _render(template, context, app)
 

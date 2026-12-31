@@ -166,7 +166,7 @@ def run_rules_sink(
     output_sink = bootstrap_output_sinks(config=config)
     handoff = None
     if handoff_enabled or persistent_checkpoints:
-        if not isinstance(input_stream, KafkaInputStream) or kafka.__version__ != '1.4.7':
+        if not isinstance(input_stream, KafkaInputStream) or kafka.__version__ != '2.3.2':
             raise RuntimeError('maintenance requires the reviewed Kafka input implementation')
         handoff = OutputHandoff(
             enabled=True,
