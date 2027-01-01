@@ -4,6 +4,7 @@ use prost::Message as ProstMessage;
 use prost_types::Timestamp;
 use serde::Deserialize;
 use serde_json::Value;
+use time::{Format, OffsetDateTime};
 
 use crate::{
     coordinator_metrics::OspreyCoordinatorMetrics,
@@ -73,12 +74,17 @@ fn coerce_action_id(id: Option<Value>) -> Result<Option<u64>> {
 /// was ingested, which is much later for backfilled events, so it is only a
 /// fallback for envelopes without a usable `send_time`.
 fn envelope_timestamp(send_time: Option<Value>, message_timestamp: Timestamp) -> Timestamp {
+    // Not `Timestamp::from_str`: in prost-types 0.12 it panics on a truncated
+    // time such as "2026-01-01T".
     match send_time
         .as_ref()
         .and_then(Value::as_str)
-        .map(str::parse::<Timestamp>)
+        .map(|send_time| OffsetDateTime::parse(send_time, Format::Rfc3339))
     {
-        Some(Ok(send_time)) => send_time,
+        Some(Ok(send_time)) => Timestamp {
+            seconds: send_time.unix_timestamp(),
+            nanos: send_time.nanosecond() as i32,
+        },
         _ => {
             tracing::warn!(
                 {send_time = ?send_time},
@@ -339,11 +345,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_decode_kafka_input_stream_envelope_keeps_fractional_send_time() {
+        let message = kafka_envelope(Some(json!("2026-01-01T00:00:00.250000+00:00")));
+
+        let action = decode(&message).await;
+
+        assert_eq!(
+            action.timestamp,
+            Some(Timestamp {
+                seconds: 1_767_225_600,
+                nanos: 250_000_000,
+            })
+        );
+    }
+
+    #[tokio::test]
     async fn test_decode_kafka_input_stream_envelope_without_usable_send_time() {
         for send_time in [
             None,
             Some(Value::Null),
             Some(json!("yesterday")),
+            Some(json!("2026-01-01T")),
+            Some(json!("2026-01-01T00:00:0")),
+            Some(json!("2026-01-01T00:00:00+")),
             Some(json!(1767225600)),
         ] {
             let action = decode(&kafka_envelope(send_time.clone())).await;
