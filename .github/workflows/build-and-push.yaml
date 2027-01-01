@@ -31,12 +31,6 @@ on:
     tags:
       - 'divine-v*'
 
-# Serialize runs per ref so an older main push cannot finish after a newer one
-# and dispatch an older image tag to production.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
 env:
   REGISTRY: ghcr.io
   ORG: divinevideo
@@ -157,6 +151,12 @@ jobs:
     name: Dispatch Production Image Deploy
     needs: build-and-push
     runs-on: ubuntu-24.04
+    # Serialize production dispatches on main without dropping intermediate
+    # image builds in build-and-push. Combined with the main-tip check below,
+    # an older push or rerun cannot overwrite production with a stale commit.
+    concurrency:
+      group: osprey-production-deploy-${{ github.ref }}
+      cancel-in-progress: false
     if: >-
       github.event_name == 'push' &&
       github.ref == 'refs/heads/main' &&
@@ -217,6 +217,38 @@ jobs:
           private-key: ${{ secrets.CORECONFIG_DISPATCH_APP_PRIVATE_KEY }}
           owner: divinevideo
           repositories: divine-iac-coreconfig
+
+      - name: Verify production ClickHouse schema compatibility
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          coreconfig_prod="${RUNNER_TEMP}/coreconfig-migrate-replicated.sh"
+          coreconfig_base="${RUNNER_TEMP}/coreconfig-init-schema-job.yaml"
+          gh api \
+            repos/divinevideo/divine-iac-coreconfig/contents/k8s/applications/osprey-clickhouse-schema/overlays/production/migrate-replicated.sh \
+            --jq '.content' | base64 -d > "$coreconfig_prod"
+          gh api \
+            repos/divinevideo/divine-iac-coreconfig/contents/k8s/applications/osprey-clickhouse-schema/base/init-schema-job.yaml \
+            --jq '.content' | base64 -d > "$coreconfig_base"
+          python3 divine/scripts/check_coreconfig_schema.py \
+            --osprey-schema divine/clickhouse-schema/001_osprey_events.sql \
+            --coreconfig-prod-migration "$coreconfig_prod" \
+            --coreconfig-base-schema "$coreconfig_base"
+
+      - name: Verify commit is still the tip of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          main_tip="$(gh api "repos/${REPO}/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$main_tip" != "$HEAD_SHA" ]]; then
+            echo "::error::Refusing to dispatch stale commit ${HEAD_SHA}: refs/heads/main is now at ${main_tip}. Deliberate rollbacks must be dispatched through divine-iac-coreconfig rather than rerunning an older workflow run."
+            exit 1
+          fi
+          echo "Verified ${HEAD_SHA} is still the tip of refs/heads/main."
 
       - name: Trigger image deploy
         env:

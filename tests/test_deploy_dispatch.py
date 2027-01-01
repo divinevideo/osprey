@@ -14,6 +14,8 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_PAYLOAD_SCRIPT = REPO_ROOT / 'divine' / 'scripts' / 'build-deploy-payload.sh'
 WAIT_CI_SCRIPT = REPO_ROOT / 'divine' / 'scripts' / 'wait-for-ci-runs.sh'
+CHECK_SCHEMA_SCRIPT = REPO_ROOT / 'divine' / 'scripts' / 'check_coreconfig_schema.py'
+OSPREY_SCHEMA_SQL = REPO_ROOT / 'divine' / 'clickhouse-schema' / '001_osprey_events.sql'
 BUILD_AND_PUSH_WORKFLOW = REPO_ROOT / '.github' / 'workflows' / 'build-and-push.yaml'
 PUBLISH_COORDINATOR_WORKFLOW = REPO_ROOT / '.github' / 'workflows' / 'publish-coordinator-image.yml'
 
@@ -282,10 +284,114 @@ def test_wait_for_ci_runs_fails_when_runs_missing(tmp_path: Path) -> None:
     assert 'No push run' in result.stdout
 
 
+def test_check_coreconfig_schema_passes_when_all_columns_present(tmp_path: Path) -> None:
+    coreconfig_prod = tmp_path / 'migrate-replicated.sh'
+    coreconfig_base = tmp_path / 'init-schema-job.yaml'
+    sql = OSPREY_SCHEMA_SQL.read_text(encoding='utf-8')
+    coreconfig_prod.write_text(sql, encoding='utf-8')
+    coreconfig_base.write_text(sql, encoding='utf-8')
+
+    result = subprocess.run(
+        [
+            'python3',
+            str(CHECK_SCHEMA_SCRIPT),
+            '--osprey-schema',
+            str(OSPREY_SCHEMA_SQL),
+            '--coreconfig-prod-migration',
+            str(coreconfig_prod),
+            '--coreconfig-base-schema',
+            str(coreconfig_base),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert 'Verified all' in result.stdout
+
+
+def test_check_coreconfig_schema_fails_when_column_missing(tmp_path: Path) -> None:
+    osprey_schema = tmp_path / '001_osprey_events.sql'
+    osprey_schema.write_text(
+        """
+CREATE TABLE IF NOT EXISTS osprey.osprey_events
+(
+    `__time` DateTime64(3, 'UTC'),
+    `__action_id` UInt64,
+    `EventId` String DEFAULT '',
+    `BrandNewRule` UInt8 DEFAULT 0,
+    INDEX idx_event_id EventId TYPE bloom_filter GRANULARITY 4
+)
+ENGINE = MergeTree();
+ALTER TABLE osprey.osprey_events ADD COLUMN IF NOT EXISTS `BrandNewRule` UInt8 DEFAULT 0;
+""",
+        encoding='utf-8',
+    )
+    coreconfig_prod = tmp_path / 'migrate-replicated.sh'
+    coreconfig_prod.write_text(
+        "ALTER TABLE osprey_events ADD COLUMN IF NOT EXISTS `EventId` String DEFAULT '' SETTINGS alter_sync = 2;\n",
+        encoding='utf-8',
+    )
+    coreconfig_base = tmp_path / 'init-schema-job.yaml'
+    coreconfig_base.write_text(
+        """
+CREATE TABLE IF NOT EXISTS osprey_events (
+  `__time` DateTime64(3, 'UTC'),
+  `__action_id` UInt64,
+  `EventId` String DEFAULT ''
+) ENGINE = MergeTree();
+""",
+        encoding='utf-8',
+    )
+
+    result = subprocess.run(
+        [
+            'python3',
+            str(CHECK_SCHEMA_SCRIPT),
+            '--osprey-schema',
+            str(osprey_schema),
+            '--coreconfig-prod-migration',
+            str(coreconfig_prod),
+            '--coreconfig-base-schema',
+            str(coreconfig_base),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert 'BrandNewRule' in result.stderr
+
+
+def test_check_coreconfig_schema_fails_closed_on_unparseable_schema(tmp_path: Path) -> None:
+    empty_schema = tmp_path / 'empty.sh'
+    empty_schema.write_text('#!/usr/bin/env bash\necho noop\n', encoding='utf-8')
+    base_schema = tmp_path / 'init-schema-job.yaml'
+    base_schema.write_text(OSPREY_SCHEMA_SQL.read_text(encoding='utf-8'), encoding='utf-8')
+
+    result = subprocess.run(
+        [
+            'python3',
+            str(CHECK_SCHEMA_SCRIPT),
+            '--osprey-schema',
+            str(OSPREY_SCHEMA_SQL),
+            '--coreconfig-prod-migration',
+            str(empty_schema),
+            '--coreconfig-base-schema',
+            str(base_schema),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert 'Failed to parse' in result.stderr
+
+
 def test_build_and_push_workflow_contract() -> None:
     workflow = yaml.safe_load(BUILD_AND_PUSH_WORKFLOW.read_text(encoding='utf-8'))
 
-    assert workflow['concurrency']['cancel-in-progress'] is False
+    assert 'concurrency' not in workflow
 
     matrix_entries = workflow['jobs']['build-and-push']['strategy']['matrix']['include']
     deploy_enabled = [entry['image'] for entry in matrix_entries if entry.get('deploy_production') is True]
@@ -297,24 +403,30 @@ def test_build_and_push_workflow_contract() -> None:
 
     deploy_job = workflow['jobs']['deploy']
     assert deploy_job['needs'] == 'build-and-push'
+    assert deploy_job['concurrency']['cancel-in-progress'] is False
     deploy_if = deploy_job['if']
     assert "github.event_name == 'push'" in deploy_if
     assert "github.ref == 'refs/heads/main'" in deploy_if
     assert "vars.AUTO_DEPLOY_PRODUCTION == 'true'" in deploy_if
 
     step_names = [step.get('name', '') for step in deploy_job['steps']]
-    cred_idx = next(i for i, name in enumerate(step_names) if 'CORECONFIG' in name.upper() or 'Coreconfig' in name)
+    cred_idx = next(i for i, name in enumerate(step_names) if 'Coreconfig' in name)
     token_idx = next(
         i
         for i, step in enumerate(deploy_job['steps'])
         if step.get('uses', '').startswith('actions/create-github-app-token@')
     )
-    assert cred_idx < token_idx
+    schema_idx = next(i for i, name in enumerate(step_names) if 'ClickHouse schema compatibility' in name)
+    tip_idx = next(i for i, name in enumerate(step_names) if 'tip of main' in name)
+    dispatch_idx = next(i for i, name in enumerate(step_names) if 'Trigger image deploy' in name)
+    assert cred_idx < token_idx < schema_idx < tip_idx < dispatch_idx
 
     raw_workflow = BUILD_AND_PUSH_WORKFLOW.read_text(encoding='utf-8')
     assert 'repos/divinevideo/divine-iac-coreconfig/dispatches' in raw_workflow
     assert 'divine/scripts/wait-for-ci-runs.sh' in raw_workflow
     assert 'divine/scripts/build-deploy-payload.sh' in raw_workflow
+    assert 'divine/scripts/check_coreconfig_schema.py' in raw_workflow
+    assert 'git/ref/heads/main' in raw_workflow
 
     upstream_coordinator = PUBLISH_COORDINATOR_WORKFLOW.read_text(encoding='utf-8')
     assert 'image-deploy' not in upstream_coordinator
