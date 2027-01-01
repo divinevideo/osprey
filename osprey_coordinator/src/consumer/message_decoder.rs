@@ -60,7 +60,9 @@ fn coerce_action_id(id: Option<Value>) -> Result<Option<u64>> {
             .as_u64()
             .map(Some)
             .ok_or_else(|| anyhow!("invalid action id {id}: expected an unsigned integer")),
-        Some(other) => Err(anyhow!("invalid action id {other}: expected a string or integer")),
+        Some(other) => Err(anyhow!(
+            "invalid action id {other}: expected a string or integer"
+        )),
     }
 }
 
@@ -282,7 +284,10 @@ mod tests {
             &metrics,
         )
         .await;
-        assert!(result.is_err(), "msgpack array should not decode as an action");
+        assert!(
+            result.is_err(),
+            "msgpack array should not decode as an action"
+        );
 
         // A JSON document that is not a Kafka input-stream envelope.
         let result = decode_msgpack_json_message(
@@ -293,6 +298,9 @@ mod tests {
             &metrics,
         )
         .await;
-        assert!(result.is_err(), "envelope without an action should not decode");
+        assert!(
+            result.is_err(),
+            "envelope without an action should not decode"
+        );
     }
 }
