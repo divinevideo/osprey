@@ -66,6 +66,29 @@ fn coerce_action_id(id: Option<Value>) -> Result<Option<u64>> {
     }
 }
 
+/// Returns the time of an action carried by a Kafka input-stream envelope.
+///
+/// `send_time` is when the action happened, and is what the Python worker uses
+/// when it reads the same topic directly. The record's own timestamp is when it
+/// was ingested, which is much later for backfilled events, so it is only a
+/// fallback for envelopes without a usable `send_time`.
+fn envelope_timestamp(send_time: Option<Value>, message_timestamp: Timestamp) -> Timestamp {
+    match send_time
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(str::parse::<Timestamp>)
+    {
+        Some(Ok(send_time)) => send_time,
+        _ => {
+            tracing::warn!(
+                {send_time = ?send_time},
+                "missing or invalid send_time, using the message timestamp"
+            );
+            message_timestamp
+        }
+    }
+}
+
 /// Decodes the JSON action format of the non-proto input streams.
 ///
 /// Two payload shapes share this decoder:
@@ -102,9 +125,10 @@ pub async fn decode_msgpack_json_message(
     }
 
     // The Kafka input-stream envelope wraps the action in a `data` object.
-    // `send_time` is ignored in favour of the message timestamp.
     #[derive(Deserialize, Debug)]
     struct KafkaStreamMessage {
+        #[serde(default)]
+        send_time: Option<Value>,
         data: Action,
     }
 
@@ -113,9 +137,16 @@ pub async fn decode_msgpack_json_message(
         Err(_) => None,
     };
 
-    let action = match wrapped_json {
-        Some(action_json) => serde_json::from_str::<Action>(&action_json)?,
-        None => serde_json::from_slice::<KafkaStreamMessage>(message_data)?.data,
+    let (action, timestamp) = match wrapped_json {
+        Some(action_json) => (
+            serde_json::from_str::<Action>(&action_json)?,
+            message_timestamp,
+        ),
+        None => {
+            let message = serde_json::from_slice::<KafkaStreamMessage>(message_data)?;
+            let timestamp = envelope_timestamp(message.send_time, message_timestamp);
+            (message.data, timestamp)
+        }
     };
 
     let serde_json_vec = serde_json::to_vec(&action.data)?;
@@ -138,7 +169,7 @@ pub async fn decode_msgpack_json_message(
         action_name: action.name,
         action_data: Some(ActionData::JsonActionData(serde_json_vec)),
         secret_data: optional_secret_data,
-        timestamp: Some(message_timestamp),
+        timestamp: Some(timestamp),
     })
 }
 
@@ -153,6 +184,12 @@ mod tests {
     use crate::proto::osprey_coordinator_action::{ActionData, SecretData};
     use crate::proto::OspreyCoordinatorAction;
     use crate::snowflake_client::SnowflakeClient;
+
+    /// The timestamp of the record itself, as opposed to its `send_time`.
+    const MESSAGE_TIMESTAMP: Timestamp = Timestamp {
+        seconds: 1_800_000_000,
+        nanos: 0,
+    };
 
     fn snowflake_client() -> SnowflakeClient {
         SnowflakeClient::new("http://localhost:8088".to_string())
@@ -169,7 +206,7 @@ mod tests {
         decode_msgpack_json_message(
             message_data,
             42,
-            Timestamp::default(),
+            MESSAGE_TIMESTAMP,
             &snowflake_client(),
             &OspreyCoordinatorMetrics::new(),
         )
@@ -266,6 +303,56 @@ mod tests {
                 assert_eq!(secret_data, json!({"token": "secret"}));
             }
             _ => panic!("expected json secret data"),
+        }
+    }
+
+    fn kafka_envelope(send_time: Option<Value>) -> Vec<u8> {
+        let mut message = json!({
+            "data": {"action_id": 4711, "action_name": "nostr_kind_1984", "data": {}},
+        });
+        if let Some(send_time) = send_time {
+            message["send_time"] = send_time;
+        }
+        serde_json::to_vec(&message).expect("envelope should serialize")
+    }
+
+    #[tokio::test]
+    async fn test_decode_kafka_input_stream_envelope_uses_send_time_as_timestamp() {
+        // 2026-01-01T00:00:00Z, in the spellings producers use: Python's
+        // `isoformat()` (the nostr bridge), `Z`, and a non-UTC offset.
+        for send_time in [
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T02:00:00+02:00",
+        ] {
+            let action = decode(&kafka_envelope(Some(json!(send_time)))).await;
+
+            assert_eq!(
+                action.timestamp,
+                Some(Timestamp {
+                    seconds: 1_767_225_600,
+                    nanos: 0,
+                }),
+                "send_time {send_time}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_decode_kafka_input_stream_envelope_without_usable_send_time() {
+        for send_time in [
+            None,
+            Some(Value::Null),
+            Some(json!("yesterday")),
+            Some(json!(1767225600)),
+        ] {
+            let action = decode(&kafka_envelope(send_time.clone())).await;
+
+            assert_eq!(
+                action.timestamp,
+                Some(MESSAGE_TIMESTAMP),
+                "send_time {send_time:?}"
+            );
         }
     }
 
