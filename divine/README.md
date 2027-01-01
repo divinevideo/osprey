@@ -52,6 +52,22 @@ OSPREY_CLICKHOUSE_BATCH_SIZE=500
 Apply `divine/clickhouse-schema/001_osprey_events.sql` to your ClickHouse instance.
 Follows the same pattern as `funnelcake-clickhouse-schema` in divine-iac-coreconfig.
 
+### Production Image Deploy Dispatch
+
+`.github/workflows/build-and-push.yaml` publishes GHCR images on pushes to `main` and, when enabled, dispatches `image-deploy` to `divinevideo/divine-iac-coreconfig` (matching `divine-iac-coreconfig#3860`) after `code-quality.yml`, `divine-integration-tests.yml`, and `integration-tests.yml` pass for the commit.
+
+- **Dispatched stateless workloads:** `osprey-coordinator`, `osprey-divine-worker` (updates both `osprey-workers` and `osprey-ui-api` overlays), and `osprey-nostr-bridge`.
+- **Excluded / held workloads:**
+  - `osprey-ui` (`divine-iac-coreconfig#1819` — production HTTPRoute exposure hold).
+  - `osprey-clickhouse-schema` (`divine-iac-coreconfig#3645` — ClickHouse schema app stays manual-sync only).
+  - `osprey-worker` (upstream worker image, not in coreconfig's allowlist) and stateful stacks (`osprey-kafka`, `osprey-postgres`, `osprey-etcd`).
+- **Schema-first and stale-rerun guards:**
+  - Before dispatching, the `deploy` job checks that every column in `divine/clickhouse-schema/001_osprey_events.sql` is already declared in `divinevideo/divine-iac-coreconfig`'s `k8s/applications/osprey-clickhouse-schema/overlays/production/migrate-replicated.sh` (`divine/scripts/check_coreconfig_schema.py`). Because `ClickHouseOutputSink` discards a batch if any column is missing in production, merge and sync new ClickHouse columns in `divine-iac-coreconfig` **before** merging Osprey worker/rule changes that emit them.
+  - Before dispatching, the `deploy` job also verifies that `github.sha` is still the current tip of `refs/heads/main`, so rerunning an older workflow run cannot silently roll production back.
+- **Repository prerequisites (fail-closed until configured):**
+  1. Share the organization secrets `CORECONFIG_DISPATCH_APP_ID` and `CORECONFIG_DISPATCH_APP_PRIVATE_KEY` with `divinevideo/osprey` (backed by the dispatch GitHub App installed on `divinevideo/divine-iac-coreconfig`).
+  2. Set repository variable `AUTO_DEPLOY_PRODUCTION=true` on `divinevideo/osprey`. While unset (or set to values such as `false`), the `deploy` job is skipped. GitHub Actions string comparison in `if:` is case-insensitive, so non-lowercase variants like `TRUE` enter the job and then fail closed in `build-deploy-payload.sh`. If `AUTO_DEPLOY_PRODUCTION=true` is set before the secrets are shared, the `deploy` job fails fast with a clear error message.
+
 ## TODO
 
 - [ ] Wire `clickhouse.py` into UI API views (replace `druid.py` imports)

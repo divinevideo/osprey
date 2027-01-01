@@ -1,5 +1,28 @@
 name: Build and Push Docker Images
 
+# Publishes Osprey GHCR images and, on green pushes to main when the repository
+# variable AUTO_DEPLOY_PRODUCTION is "true", dispatches image-deploy to
+# divinevideo/divine-iac-coreconfig (receiver contract: divine-iac-coreconfig#3860).
+#
+# Dispatched production workloads (stateless allowlist):
+#   - osprey-coordinator
+#   - osprey-divine-worker (updates both osprey-workers and osprey-ui-api overlays)
+#   - osprey-nostr-bridge
+#
+# Explicitly excluded from production auto-deploy:
+#   - osprey-ui (TODO(divinevideo/divine-iac-coreconfig#1819): HTTPRoute exposure hold)
+#   - osprey-clickhouse-schema (divine-iac-coreconfig#3645: schema app, manual sync only)
+#   - osprey-worker (upstream worker image, not in coreconfig allowlist)
+#   - stateful stacks (osprey-kafka, osprey-postgres, osprey-etcd)
+#
+# Required GitHub repository variable to enable auto-deploy:
+#   AUTO_DEPLOY_PRODUCTION = "true" (fail-closed when unset or any other value)
+#
+# Required GitHub secrets (org-level, shared with divinevideo/osprey):
+#   CORECONFIG_DISPATCH_APP_ID
+#   CORECONFIG_DISPATCH_APP_PRIVATE_KEY
+#   (from the GitHub App installed on divinevideo/divine-iac-coreconfig)
+
 on:
   push:
     branches:
@@ -25,18 +48,26 @@ jobs:
           - image: osprey-coordinator
             context: .
             dockerfile: osprey_coordinator/Dockerfile
+            deploy_production: true
           - image: osprey-worker
             context: .
             dockerfile: osprey_worker/Dockerfile
+            deploy_production: false
           - image: osprey-ui
             context: .
             dockerfile: osprey_ui/Dockerfile
+            # TODO(divinevideo/divine-iac-coreconfig#1819): keep osprey-ui
+            # excluded from production auto-deploy until the
+            # osprey.admin.divine.video HTTPRoute exposure hazard is resolved.
+            deploy_production: false
           - image: osprey-divine-worker
             context: .
             dockerfile: divine/Dockerfile.worker
+            deploy_production: true
           - image: osprey-nostr-bridge
             context: divine/nostr-kafka-bridge
             dockerfile: divine/nostr-kafka-bridge/Dockerfile
+            deploy_production: true
 
     steps:
       - uses: actions/checkout@v4
@@ -61,6 +92,7 @@ jobs:
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/build-push-action@v5
+        id: build
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
@@ -69,3 +101,177 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Record published digest for production deploy
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          vars.AUTO_DEPLOY_PRODUCTION == 'true' &&
+          matrix.deploy_production
+        env:
+          IMAGE_NAME: ${{ matrix.image }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          META_TAGS: ${{ steps.meta.outputs.tags }}
+          EXPECTED_REF_PREFIX: ${{ env.REGISTRY }}/${{ env.ORG }}/${{ matrix.image }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          short_sha="${GITHUB_SHA:0:7}"
+          expected_ref="${EXPECTED_REF_PREFIX}:${short_sha}"
+          if ! grep -Fxq "$expected_ref" <<<"$META_TAGS"; then
+            echo "::error::Expected short-SHA tag '${expected_ref}' was not produced by docker/metadata-action"
+            exit 1
+          fi
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid published digest for ${IMAGE_NAME}: '${IMAGE_DIGEST}'"
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/deploy-digests"
+          jq -cn \
+            --arg name "$IMAGE_NAME" \
+            --arg tag "$short_sha" \
+            --arg digest "$IMAGE_DIGEST" \
+            '{name: $name, tag: $tag, digest: $digest}' \
+            > "${RUNNER_TEMP}/deploy-digests/${IMAGE_NAME}.json"
+
+      - name: Upload digest metadata artifact
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          vars.AUTO_DEPLOY_PRODUCTION == 'true' &&
+          matrix.deploy_production
+        uses: actions/upload-artifact@v4
+        with:
+          name: osprey-deploy-digest-${{ matrix.image }}
+          path: ${{ runner.temp }}/deploy-digests/${{ matrix.image }}.json
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    name: Dispatch Production Image Deploy
+    needs: build-and-push
+    runs-on: ubuntu-24.04
+    # Serialize production dispatches on main without dropping intermediate
+    # image builds in build-and-push. Combined with the main-tip check below,
+    # an older push or rerun cannot overwrite production with a stale commit.
+    concurrency:
+      group: osprey-production-deploy-${{ github.ref }}
+      cancel-in-progress: false
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      vars.AUTO_DEPLOY_PRODUCTION == 'true'
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Coreconfig dispatch App credentials are configured
+        env:
+          HAS_APP_ID: ${{ secrets.CORECONFIG_DISPATCH_APP_ID != '' }}
+          HAS_APP_PRIVATE_KEY: ${{ secrets.CORECONFIG_DISPATCH_APP_PRIVATE_KEY != '' }}
+        run: |
+          if [[ "$HAS_APP_ID" != "true" || "$HAS_APP_PRIVATE_KEY" != "true" ]]; then
+            echo "::error::AUTO_DEPLOY_PRODUCTION is 'true', but CORECONFIG_DISPATCH_APP_ID and/or CORECONFIG_DISPATCH_APP_PRIVATE_KEY are not available to this repository. Share the organization secrets with divinevideo/osprey (for the dispatch GitHub App installed on divinevideo/divine-iac-coreconfig) before enabling AUTO_DEPLOY_PRODUCTION."
+            exit 1
+          fi
+
+      - name: Wait for main CI checks to pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+        run: bash divine/scripts/wait-for-ci-runs.sh
+
+      - name: Download published image digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: osprey-deploy-digest-*
+          path: ${{ runner.temp }}/deploy-digests
+          merge-multiple: true
+
+      - name: Build and validate deploy payload
+        id: deploy-payload
+        env:
+          AUTO_DEPLOY_PRODUCTION: ${{ vars.AUTO_DEPLOY_PRODUCTION }}
+        run: |
+          set -euo pipefail
+          payload="$(
+            bash divine/scripts/build-deploy-payload.sh \
+              "${{ github.event_name }}" \
+              "${{ github.ref }}" \
+              "${{ github.sha }}" \
+              "${{ github.repository }}" \
+              "${{ github.ref_name }}" \
+              "${RUNNER_TEMP}/deploy-digests"
+          )"
+          echo "payload=${payload}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CORECONFIG_DISPATCH_APP_ID }}
+          private-key: ${{ secrets.CORECONFIG_DISPATCH_APP_PRIVATE_KEY }}
+          owner: divinevideo
+          repositories: divine-iac-coreconfig
+
+      - name: Verify production ClickHouse schema compatibility
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          coreconfig_prod="${RUNNER_TEMP}/coreconfig-migrate-replicated.sh"
+          coreconfig_base="${RUNNER_TEMP}/coreconfig-init-schema-job.yaml"
+          gh api \
+            repos/divinevideo/divine-iac-coreconfig/contents/k8s/applications/osprey-clickhouse-schema/overlays/production/migrate-replicated.sh \
+            --jq '.content' | base64 -d > "$coreconfig_prod"
+          gh api \
+            repos/divinevideo/divine-iac-coreconfig/contents/k8s/applications/osprey-clickhouse-schema/base/init-schema-job.yaml \
+            --jq '.content' | base64 -d > "$coreconfig_base"
+          python3 divine/scripts/check_coreconfig_schema.py \
+            --osprey-schema divine/clickhouse-schema/001_osprey_events.sql \
+            --coreconfig-prod-migration "$coreconfig_prod" \
+            --coreconfig-base-schema "$coreconfig_base"
+
+      - name: Verify commit is still the tip of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          main_tip="$(gh api "repos/${REPO}/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$main_tip" != "$HEAD_SHA" ]]; then
+            echo "::error::Refusing to dispatch stale commit ${HEAD_SHA}: refs/heads/main is now at ${main_tip}. Deliberate rollbacks must be dispatched through divine-iac-coreconfig rather than rerunning an older workflow run."
+            exit 1
+          fi
+          echo "Verified ${HEAD_SHA} is still the tip of refs/heads/main."
+
+      - name: Trigger image deploy
+        env:
+          DISPATCH_PAYLOAD: ${{ steps.deploy-payload.outputs.payload }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/divinevideo/divine-iac-coreconfig/dispatches \
+            --input - <<<"$DISPATCH_PAYLOAD"
+
+          {
+            echo "## Production Image Deploy Dispatched"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Application | \`osprey\` |"
+            echo "| Image Tag | \`$(jq -r '.client_payload.images[0].tag' <<<"$DISPATCH_PAYLOAD")\` |"
+            echo "| Environments | \`$(jq -c '.client_payload.environments' <<<"$DISPATCH_PAYLOAD")\` |"
+            echo "| Auto-Promote | \`$(jq -r '.client_payload.auto_promote' <<<"$DISPATCH_PAYLOAD")\` |"
+            echo ""
+            echo "### Dispatched Images"
+            echo ""
+            echo "| Image | Digest |"
+            echo "|-------|--------|"
+            jq -r '.client_payload.images[] | "| `\(.name)` | `\(.digest)` |"' <<<"$DISPATCH_PAYLOAD"
+          } >> "$GITHUB_STEP_SUMMARY"
