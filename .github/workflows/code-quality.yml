@@ -35,6 +35,9 @@ jobs:
       - name: Check image codec and hash compatibility
         run: uv run --locked pytest tests/test_image_dependencies.py -q
 
+      - name: Check production deploy dispatch contract
+        run: uv run --locked pytest tests/test_deploy_dispatch.py -q
+
       - name: Set PY
         run: echo "PY=$(python -VV | sha256sum | cut -d' ' -f1)" >> $GITHUB_ENV
       - uses: actions/cache@v4
