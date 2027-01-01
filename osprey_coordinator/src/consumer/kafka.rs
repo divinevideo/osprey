@@ -158,9 +158,16 @@ pub async fn start_kafka_consumer(
     let mut consumer = KafkaConsumer::new().await?;
     let config = ConsumerConfig::default();
 
+    // Created once and polled first on every pass: a listener only sees signals
+    // that arrive after its first poll, so one created per pass would miss a
+    // signal sent while a message is waiting for its ack.
+    let exit_signal = exit_signal();
+    tokio::pin!(exit_signal);
+
     loop {
         tokio::select! {
-            _ = exit_signal() => {
+            biased;
+            _ = &mut exit_signal => {
                 tracing::info!("Received exit signal, shutting down Kafka consumer");
                 return Ok(());
             }
@@ -206,6 +213,7 @@ pub async fn start_kafka_consumer(
                             {error = %e, ack_id = %ack_id, message_id = %message_id},
                             "[kafka] failed to decode message"
                         );
+                        metrics.async_classification_failure_decode.incr();
                         if let Err(nack_err) = consumer.nack(&message).await {
                             tracing::error!(
                                 {error = %nack_err, message_id = %message_id},
